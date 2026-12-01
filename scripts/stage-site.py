@@ -11,6 +11,7 @@ def main():
     args.add_argument("destination", type=Path)
     args.add_argument("--with-cave", action="store_true", help="include your local freeware test archive")
     args.add_argument("--with-experimental", action="store_true", help="include the prepared WebWindows bundles")
+    args.add_argument("--with-boxedwine64", action="store_true", help="include the prepared Boxedwine64 runtime")
     settings = args.parse_args()
     destination = settings.destination.resolve()
     if destination.exists():
@@ -27,6 +28,12 @@ def main():
         entries.append("demo/dou_1006.zip")
     if settings.with_experimental:
         entries.append("engines/webwindows")
+    if settings.with_boxedwine64:
+        entries.append("engines/boxedwine64")
+        if not (ROOT / "engines/boxedwine64/runtime/boxedwine64.wasm").is_file():
+            args.error("run scripts/prepare-boxedwine64.py before staging Boxedwine64")
+    else:
+        entries.extend(("engines/boxedwine64/index.html", "engines/boxedwine64/local.js"))
     for entry in entries:
         if not (ROOT / entry).exists():
             args.error(f"missing prepared asset {entry}")

@@ -13,3 +13,5 @@ games/openttd/lang/
 games/openttd/COPYING
 engines/webwindows/
 games/openttd/.prepared-*
+
+engines/boxedwine64/runtime/

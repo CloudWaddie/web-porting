@@ -1,0 +1,112 @@
+diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-launcher.js
+--- a/project/emscripten/wine64-launcher.js
++++ b/project/emscripten/wine64-launcher.js
+@@ -101,8 +101,11 @@
+         return m ? decodeURIComponent(m[1].replace(/\+/g, " ")) : null;
+     }
+-    var BASE = param("base");
++    var localBoot = window.win32ToolkitBoot;
++    var APP_ZIP = "toolkit-local.zip";
++    var SHIM_ZIP = "toolkit-gl-shim.zip";
++    var BASE = localBoot ? localBoot.runtime : param("base");
+     if (BASE === null) BASE = "./";
+     if (BASE.length && !BASE.endsWith("/")) BASE += "/";
+-    var CHUNKED = param("chunked") === "1"; // fetch zips as <zip>.partNNN via manifest
++    var CHUNKED = !!localBoot || param("chunked") === "1"; // fetch zips as <zip>.partNNN via manifest
+     // Lazy rootfs (M7): don't
+     // download wine64.zip (~196MB) up front — mount it FROM ITS URL. The C++
+@@ -119,5 +122,5 @@
+     // certifies the ?lazy=0 escape hatch, and the non-gating lazy smoke
+     // remains as the runner monitor).
+-    var LAZY = param("lazy") !== "0";
++    var LAZY = !localBoot && param("lazy") !== "0";
+     var wineZipArg = "wine64.zip"; // replaced by a bw64url: spec in lazy mode
+     // 32-bit Windows programs (M22): the i386 half of the same Debian wine
+@@ -159,8 +162,8 @@
+     }
+     // Initial config from the URL (?boot / ?novideo / ?p / ?session).
+-    applyRunConfig(param("p"), {
++    applyRunConfig(localBoot ? localBoot.program : param("p"), {
+         boot: param("boot") === "1",
+         novideo: param("novideo") === "1",
+-        session: param("session") !== "0"
++        session: !localBoot && param("session") !== "0"
+     });
+
+@@ -171,5 +174,5 @@
+
+     function setStatusText(text) {
+-        if (statusElement) statusElement.innerHTML = text;
++        if (statusElement) statusElement.textContent = text;
+     }
+
+@@ -198,4 +201,5 @@
+         // TEMP D3D bring-up: ?winedbg=<channels> sets WINEDEBUG for the reload
+         // (?session=0) path so we can see loaddll/d3d failures. Remove before ship.
++        if (localBoot) e.push("WINEDLLOVERRIDES=winepulse.drv=d");
+         var wd = param("winedbg");
+         if (wd) e.push("WINEDEBUG=" + wd);
+@@ -220,5 +224,9 @@
+     // --- build the wine64 argv ----------------------------------------------
+     function buildArguments() {
+-        var args = ["-root", ROOT, "-zip", GLIBC_ZIP, "-zip", wineZipArg];
++        var args = ["-root", ROOT];
++        if (localBoot) {
++            args.push("-zip", SHIM_ZIP, "-zip", APP_ZIP, "-w", localBoot.directory);
++        }
++        args.push("-zip", GLIBC_ZIP, "-zip", wineZipArg);
+         if (wine32ZipArg) args.push("-zip", wine32ZipArg);
+         // The pre-booted prefix is a third overlay; mount it only when we'll use
+@@ -259,5 +267,6 @@
+             // reload-per-app path; ?session=0.)
+             prefixEnv().forEach(function (kv) { args.push("-env", kv); });
+-            wineProgArgv(PROG).forEach(function (tok) { args.push(tok); });
++            if (localBoot) args.push(WINE64, PROG);
++            else wineProgArgv(PROG).forEach(function (tok) { args.push(tok); });
+         } else {
+             // Bare wine64 --version (correctness boot, no prefix needed).
+@@ -440,4 +449,5 @@
+         if (USE_PREFIX) names.push(PREFIX_ZIP);
+         if (EXTRA_ZIP) names.push(EXTRA_ZIP);
++        if (localBoot) names.push(SHIM_ZIP, APP_ZIP);
+         return names;
+     }
+@@ -449,5 +459,5 @@
+     // the sync XHR runs on pthread workers whose base URL is not the page's.
+     function resolveLazyWineSpec() {
+-        var w32 = param("wine32") === "0" ? Promise.resolve(null) :
++        var w32 = localBoot || param("wine32") === "0" ? Promise.resolve(null) :
+             lazySpecFor(WINE32_ZIP).catch(function () { return null; });
+         var w64 = LAZY ? lazySpecFor(WINE_ZIP) : Promise.resolve(null);
+@@ -511,5 +521,10 @@
+         neededZips().forEach(function (name) {
+             if (zipDownloads[name]) return; // already in flight / cached
+-            zipDownloads[name] = fetchZipBytes(name, aggregateProgress);
++            if (localBoot && name === APP_ZIP) {
++                zipDownloads[name] = Promise.resolve(localBoot.bytes);
++                localBoot.bytes = null;
++            } else {
++                zipDownloads[name] = fetchZipBytes(name, aggregateProgress);
++            }
+             // Swallow here only to avoid unhandled-rejection console noise before
+             // loadFilesystem chains on; IT surfaces the error to the user.
+@@ -1194,4 +1209,5 @@
+             arguments: [],
+             canvas: canvas,
++            locateFile: localBoot ? (path) => BASE + path : undefined,
+             preRun: [function () {
+                 // Inside preRun the `Module` identifier is the LIVE Emscripten
+@@ -1243,5 +1259,5 @@
+             s.id = "boxedwine64-module-script";
+             s.async = true;
+-            s.src = "boxedwine64.js";
++            s.src = localBoot ? BASE + "boxedwine64.js" : "boxedwine64.js";
+             document.body.appendChild(s);
+         }
+@@ -1532,5 +1548,5 @@
+     // very first VFS scan (no post-boot cache registration needed) and shadow
+     // the zip contents naturally. ?persist=0 disables both halves.
+-    var PERSIST = param("persist") !== "0";
++    var PERSIST = !localBoot && param("persist") !== "0";
+     var PERSIST_DB = "bw64persist", PERSIST_STORE = "files";
+     var PERSIST_FILE_CAP = 16 * 1024 * 1024;       // skip single files above this

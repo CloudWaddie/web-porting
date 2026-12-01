@@ -1,0 +1,13 @@
+diff --git a/src/lib/libwebgl.js b/src/lib/libwebgl.js
+--- a/src/lib/libwebgl.js
++++ b/src/lib/libwebgl.js
+@@ -522,7 +522,7 @@
+       }
+ #if LEGACY_GL_EMULATION
+-      // Let's see if we need to enable the standard derivatives extension
++      // Derivatives are core in WebGL 2. Its GLSL version directive must stay first.
+       var type = GLctx.getShaderParameter(GL.shaders[shader], 0x8B4F /* GL_SHADER_TYPE */);
+-      if (type == 0x8B30 /* GL_FRAGMENT_SHADER */) {
++      if (GL.currentContext.version < 2 && type == 0x8B30 /* GL_FRAGMENT_SHADER */) {
+         if (GLEmulation.findToken(source, "dFdx") ||
+             GLEmulation.findToken(source, "dFdy") ||

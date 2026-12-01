@@ -1,0 +1,92 @@
+"""Install a locally built Boxedwine64 runtime and its verified Wine assets."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from urllib.request import urlopen
+from zipfile import ZipFile, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parents[1]
+DESTINATION = ROOT / "engines/boxedwine64/runtime"
+REVISION = "58ecb0fffdd11e05bb62e7f0e80dd1af7c6402a4"
+ASSET_URL = "https://andrewnakas.github.io/Boxedwine64/"
+ASSETS = {
+    "glibc-rootfs64.zip": "1b3280c9868e39bc391141980c677b0e18b0b65c862896eefe313cb93918dd8f",
+    "glibc-rootfs64.zip.manifest.json": "344bddf58e7a36d5b0dcbb5995931c9b2304d5d9a5ceea91aed2a9c1a7e63c36",
+    "prefix64.zip": "edcad905f6c1b55b739b36bbcb532bc0612d97b77cef209511499284f955e119",
+    "prefix64.zip.manifest.json": "200422d41dadca21b615352222b17fd1e5607e8e35fe2ee135a7fa532841e912",
+    "wine64.zip.manifest.json": "af35d61ed9ef1a779c0a1fa3b3a7048dffbbf6eb9386ddadb44a4109374a17e4",
+    "wine64.zip.part000": "51d85632de7e249759bd51fb852494c3025b7c3e1707c3c9c538197d03ef1107",
+    "wine64.zip.part001": "b5830180a7aa03e1548e8e34786774f524b6706dfc95c565d432fcf42448fb15",
+    "wine64.zip.part002": "98ffc8b0e78ab41082bb2a1e73769856cc0109948455df9e38e38bb89e31d9bf",
+}
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def copy_patched(source, patch, workspace, relative):
+    target = workspace / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source / relative, target)
+    subprocess.run(["patch", "--batch", "--forward", "-p1", "-i", str(ROOT / "advanced" / patch)], cwd=workspace, check=True)
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="pinned Boxedwine64 source checkout")
+    parser.add_argument("--assets", type=Path, help="read verified Wine assets from a local directory")
+    args = parser.parse_args()
+    source = args.source.resolve()
+    actual_revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    if actual_revision != REVISION:
+        parser.error("expected Boxedwine64 revision " + REVISION)
+    build = source / "project/emscripten/Build/Wasm64Mt"
+    if not all((build / name).is_file() for name in ("boxedwine64.js", "boxedwine64.wasm")):
+        parser.error("build Boxedwine64 with make wasm64-mt first")
+
+    DESTINATION.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="toolkit-boxedwine64-", dir=DESTINATION) as temporary:
+        stage = Path(temporary)
+        launcher = copy_patched(source, "boxedwine64-local-boot.patch", stage, "project/emscripten/wine64-launcher.js")
+        guest_shim = copy_patched(source, "boxedwine64-framebuffer.patch", stage, "tools/rootfs64/libgl64/libgl64.c")
+        shutil.copyfile(source / "tools/rootfs64/libgl64/libgl64_stubs.h", guest_shim.with_name("libgl64_stubs.h"))
+        library = stage / "libGL.so.1"
+        subprocess.run([
+            "x86_64-linux-gnu-gcc", "-shared", "-fPIC", "-O2", "-fvisibility=hidden",
+            "-nostdlib", "-ffreestanding", "-Wl,-soname,libGL.so.1", "-o", library, guest_shim,
+        ], check=True)
+        overlay = stage / "toolkit-gl-shim.zip"
+        with ZipFile(overlay, "w", compression=ZIP_DEFLATED) as archive:
+            for base in ("lib", "usr/lib"):
+                archive.write(library, base + "/x86_64-linux-gnu/libGL.so.1")
+        manifest = overlay.with_suffix(".zip.manifest.json")
+        manifest.write_text(json.dumps({"totalBytes": overlay.stat().st_size, "parts": [overlay.name]}))
+
+        for name, expected in ASSETS.items():
+            cached = DESTINATION / name
+            if cached.is_file() and digest(cached) == expected:
+                continue
+            fetched = stage / name
+            if args.assets:
+                shutil.copyfile(args.assets / name, fetched)
+            else:
+                with urlopen(ASSET_URL + name, timeout=60) as response, fetched.open("wb") as output:
+                    shutil.copyfileobj(response, output)
+            if digest(fetched) != expected:
+                raise ValueError("Unexpected Boxedwine64 asset contents: " + name)
+            fetched.replace(cached)
+
+        for path in (launcher, overlay, manifest, build / "boxedwine64.js", build / "boxedwine64.wasm"):
+            shutil.copyfile(path, DESTINATION / path.name)
+        shutil.copyfile(source / "license.txt", DESTINATION / "COPYING")
+
+
+if __name__ == "__main__":
+    main()

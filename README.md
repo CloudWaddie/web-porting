@@ -45,9 +45,25 @@ To try A.W.O.L., use the [developer's Windows download](https://shotsparkstudios
 
 The tested Geometry Dash executable is x64 and imports OpenGL, FMOD, and the Steam API. The patched compiler can translate that executable. Running it through to gameplay still requires x64 thread scheduling, OpenGL, and audio support. Hollow Knight's PC build requires x64 and DirectX 10 and has yet to be tested.
 
+## Optional Boxedwine64 setup
+
+Boxedwine64 uses Wine and a WebGL 2 bridge for x64 Windows applications. Its CPU interpreter makes startup and gameplay performance dependent on the application and device. Use it for local tests with the Windows program’s resources and installed runtime DLLs. The launcher reads the chosen folder in the browser.
+
+On x86-64 Linux, install Emscripten 6.0.0, GNU Make, GNU patch, and GCC. In an Emscripten-enabled shell, run these commands from the toolkit root.
+
+```sh
+git clone https://github.com/andrewnakas/Boxedwine64.git /tmp/win32-toolkit-boxedwine64
+git -C /tmp/win32-toolkit-boxedwine64 checkout 58ecb0fffdd11e05bb62e7f0e80dd1af7c6402a4
+patch --forward -p1 -d "$EMSDK/upstream/emscripten" < advanced/emscripten-webgl-derivatives.patch
+make -C /tmp/win32-toolkit-boxedwine64/project/emscripten wasm64-mt
+python3 scripts/prepare-boxedwine64.py /tmp/win32-toolkit-boxedwine64
+```
+
+The shader patch limits the standard derivatives extension to WebGL 1. The preparation script builds the guest framebuffer shim and fetches the verified Wine runtime files. The first launch loads about 230 MiB of engine files. Choose **Boxedwine64** on the toolkit home page and select the extracted Windows game folder. Include any required Visual C++ runtime DLLs from your Windows installation or Microsoft’s redistributable.
+
 ## Static hosting and source
 
-The toolkit can be served under a repository subpath on GitHub Pages. Prepare the assets before publishing your static tree. Run `python3 scripts/stage-site.py /path/to/new-site-directory` to produce the deployable directory. Use `--with-experimental` for the optional WebWindows runner. The local Cave Story archive is only included when you pass `--with-cave`. `.nojekyll` preserves native bundle paths and the project uses relative URLs. Running Python is only necessary when preparing assets or when using Python's local static file server. Deployment requires no application server.
+The toolkit can be served under a repository subpath on GitHub Pages. Prepare the assets before publishing your static tree. Run `python3 scripts/stage-site.py /path/to/new-site-directory` to produce the deployable directory. Use `--with-experimental` for WebWindows or `--with-boxedwine64` for Boxedwine64. The local Cave Story archive is only included when you pass `--with-cave`. `.nojekyll` preserves native bundle paths and the project uses relative URLs. Running Python is only necessary when preparing assets or when using Python's local static file server. Deployment requires no application server.
 
 Generated runtime and game downloads are ignored by Git. The Cave Story download is for local testing. Publish only third-party assets that you have permission to distribute, and provide corresponding source where required. Store WebWindows on the same origin as the isolation service worker if using that backend. See [third-party sources](THIRD_PARTY.md) for the pinned inputs.
 
