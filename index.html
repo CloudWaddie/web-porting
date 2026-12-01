@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Win32 Web Toolkit</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+<header><h1>Win32 Web Toolkit</h1><p>Run Windows executables and browser ports locally.</p></header>
+<section aria-label="Game session">
+<div class="stage" id="stage">
+<div id="placeholder"><p id="status" role="status">Choose a Windows game to begin.</p></div>
+</div>
+<div class="toolbar">
+<button id="demo" data-profile="cave">Play Cave Story</button>
+<button data-profile="mindustry">Mindustry</button>
+<button data-profile="openttd">OpenTTD</button>
+<a class="button" href="advanced/" target="_blank" rel="noopener">Experimental graphics</a>
+<button id="open-package" type="button">Open ZIP or EXE</button>
+<input id="package" type="file" accept=".zip,.exe" hidden>
+<label for="entry" id="entry-label" hidden>Executable <select id="entry"></select></label>
+<button id="launch" hidden>Run</button>
+<button id="stop" hidden>Stop</button>
+<button id="fullscreen" hidden>Fullscreen</button>
+</div>
+<div id="metrics" aria-label="Runtime metrics"></div>
+<p id="controls"></p>
+<p><a href="https://studiopixel.jp/binaries/dou_1006.zip">Original Cave Story Windows ZIP</a></p>
+</section>
+</main>
+<script src="runtime/jszip.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

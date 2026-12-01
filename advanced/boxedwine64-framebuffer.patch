@@ -1,0 +1,17 @@
+diff --git a/tools/rootfs64/libgl64/libgl64.c b/tools/rootfs64/libgl64/libgl64.c
+--- a/tools/rootfs64/libgl64/libgl64.c
++++ b/tools/rootfs64/libgl64/libgl64.c
+@@ -491,5 +491,5 @@
+     // wined3d code paths see the same feature set.
+     static const GLubyte* exts     = (const GLubyte*)
+-        "GL_ARB_multitexture GL_ARB_vertex_buffer_object GL_ARB_texture_non_power_of_two GL_ARB_shader_objects GL_ARB_shading_language_100 GL_ARB_vertex_shader GL_ARB_fragment_shader";
++        "GL_ARB_multitexture GL_ARB_vertex_buffer_object GL_ARB_texture_non_power_of_two GL_ARB_shader_objects GL_ARB_shading_language_100 GL_ARB_vertex_shader GL_ARB_fragment_shader GL_EXT_framebuffer_object";
+     (void)gl64_trap(GL64_fn_glGetString, 0);
+     switch (name) {
+@@ -518,5 +518,5 @@
+     "GL_ARB_multitexture","GL_ARB_vertex_buffer_object","GL_ARB_texture_non_power_of_two",
+     "GL_ARB_shader_objects","GL_ARB_shading_language_100",
+-    "GL_ARB_vertex_shader","GL_ARB_fragment_shader",
++    "GL_ARB_vertex_shader","GL_ARB_fragment_shader","GL_EXT_framebuffer_object",
+ };
+ #define G_EXT_COUNT ((int)(sizeof(g_extList)/sizeof(g_extList[0])))

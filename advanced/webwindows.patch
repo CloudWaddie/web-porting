@@ -1,0 +1,132 @@
+diff --git a/crates/wwt/src/codegen.rs b/crates/wwt/src/codegen.rs
+index 3430003..25dca8e 100644
+--- a/crates/wwt/src/codegen.rs
++++ b/crates/wwt/src/codegen.rs
+@@ -108,6 +108,11 @@ const G_CODE_PAGES: u32 = 6;
+ /// about 1 MB of stack; translated frames take up to a few hundred bytes.
+ const MAX_CALL_DEPTH: u32 = 1000;
+
++/// Above this size the recursive structured emitter can run out of stack
++/// while compiling a single function in a browser worker. Use the existing
++/// iterative dispatcher for large control flow graphs.
++const MAX_STRUCTURED_BLOCKS: usize = 512;
++
+ /// How far (bytes) a load may be from an address that passed a check and
+ /// still skip its own (see `check_covered`).
+ const CHECK_WINDOW: u32 = 0x8000 - 16;
+@@ -1343,7 +1348,7 @@ impl<'g, 'a> FnGen<'g, 'a> {
+         // Entry: load live state.
+         let live = self.a.state_live_in(0) & ALL_STATE;
+         self.reload(live);
+-        if reducible {
++        if reducible && order.len() <= MAX_STRUCTURED_BLOCKS {
+             self.do_tree(0);
+         } else {
+             self.structured = false;
+@@ -3376,6 +3381,27 @@ fn gen_helper(h: Helper, eflags: u32) -> wasm_encoder::Function {
+
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn large_reducible_graph_uses_iterative_dispatch() {
++        use super::{opt, CodegenConfig, FnGen, Function, ModuleGen, Term};
++
++        let mut function = Function::new(0x1000);
++        function.new_block(0x1000);
++        for i in 0..super::MAX_STRUCTURED_BLOCKS {
++            let next = function.new_block(0x1001 + i as u64);
++            function.blocks[i].term = Term::Jump(next);
++        }
++        let config = CodegenConfig::default();
++        let module = ModuleGen::new(&config, std::slice::from_ref(&function));
++        let analysis = opt::analyze(&function);
++        let mut generator = FnGen::new(&module, &function, &analysis);
++
++        generator.run();
++
++        assert!(!generator.structured);
++        assert!(generator.emitted.into_iter().all(|emitted| emitted));
++    }
++
+     #[test]
+     fn eflags_helper_first() {
+         let cfg = super::CodegenConfig::default();
+diff --git a/crates/wwt/src/lift/simd.rs b/crates/wwt/src/lift/simd.rs
+index 327b7a2..9261e3e 100644
+--- a/crates/wwt/src/lift/simd.rs
++++ b/crates/wwt/src/lift/simd.rs
+@@ -18,7 +18,7 @@ pub fn is_simd(i: &Instruction) -> bool {
+     use iced_x86::CpuidFeature as C;
+     i.cpuid_features()
+         .iter()
+-        .any(|f| matches!(f, C::MMX | C::SSE | C::SSE2 | C::FXSR))
++        .any(|f| matches!(f, C::MMX | C::SSE | C::SSE2 | C::SSE3 | C::FXSR))
+ }
+
+ fn is_xmm(r: Register) -> bool {
+@@ -586,6 +586,16 @@ impl<'a> Lifter<'a> {
+                 let e = self.bin(BinOp::I32Or, e, z);
+                 self.set_flags_explicit(e);
+             }
++            M::Movsldup | M::Movshdup | M::Movddup => {
++                let source = src!(1);
++                let mask = match m {
++                    M::Movsldup => lanes(4, &[(0, 0), (0, 0), (0, 2), (0, 2)]),
++                    M::Movshdup => lanes(4, &[(0, 1), (0, 1), (0, 3), (0, 3)]),
++                    _ => lanes(8, &[(0, 0), (0, 0)]),
++                };
++                let duplicate = self.shuffle(source, source, mask);
++                self.vdst(i, duplicate);
++            }
+             M::Shufps | M::Shufpd => {
+                 let d = src!(0);
+                 let s = src!(1);
+diff --git a/runtime/wine/d3d-worker.mjs b/runtime/wine/d3d-worker.mjs
+index 0bb8971..e20946a 100644
+--- a/runtime/wine/d3d-worker.mjs
++++ b/runtime/wine/d3d-worker.mjs
+@@ -133,8 +133,19 @@ const channel = new MessageChannel();
+ const yielded = [];
+ channel.port1.onmessage = () => yielded.shift()?.();
+ const nextTask = () => new Promise((resolve) => (yielded.push(resolve), channel.port2.postMessage(0)));
+-const nextFrame = () =>
+-  new Promise((resolve) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => resolve()) : setTimeout(resolve, 16)));
++let workerAnimationFrame = typeof requestAnimationFrame === 'function';
++const nextFrame = () => new Promise((resolve) => {
++  if (workerAnimationFrame) {
++    try {
++      requestAnimationFrame(() => resolve());
++      return;
++    } catch (error) {
++      if (error.name !== 'NotSupportedError') throw error;
++      workerAnimationFrame = false;
++    }
++  }
++  setTimeout(resolve, 16);
++});
+
+ async function loop() {
+   let seen = Atomics.load(ctrl, P.PRODUCED);
+diff --git a/runtime/wine/syscalls.mjs b/runtime/wine/syscalls.mjs
+index 3ca3af0..401341a 100644
+--- a/runtime/wine/syscalls.mjs
++++ b/runtime/wine/syscalls.mjs
+@@ -574,6 +574,18 @@ export const SYSCALLS = {
+         this.w32(buf + 0x38, 0x8000); // PeakCommitment
+         return ret(0x138);
+       }
++      case 23: { // SystemInterruptInformation, Wine's RtlGenRandom source
++        // Six ULONGs per logical processor. The guest exposes one processor.
++        const size = 24;
++        if (pret && !this.writable(pret, 4)) return STATUS.ACCESS_VIOLATION;
++        if (pret) this.w32(pret, size);
++        if (len < size) return STATUS.INFO_LENGTH_MISMATCH;
++        if (!this.writable(buf, size)) return STATUS.ACCESS_VIOLATION;
++        // Web Crypto requires a non-shared view, even when guest memory is shared.
++        const random = globalThis.crypto.getRandomValues(new Uint8Array(size));
++        this.m.u8.set(random, buf);
++        return STATUS.SUCCESS;
++      }
+       case 0x4c: // SystemFirmwareTableInformation etc.
+       default:
+         this.fixme(`NtQuerySystemInformation class ${hex(cls)} not implemented`);

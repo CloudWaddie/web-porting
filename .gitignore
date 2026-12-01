@@ -1,0 +1,15 @@
+__pycache__/
+demo/*.zip
+runtime/boxedwine.js
+runtime/boxedwine-shell.js
+runtime/boxedwine.wasm
+runtime/wine11.zip
+games/mindustry/
+games/openttd/openttd.js
+games/openttd/openttd.wasm
+games/openttd/openttd.data
+games/openttd/audio/
+games/openttd/lang/
+games/openttd/COPYING
+engines/webwindows/
+games/openttd/.prepared-*
