@@ -9,9 +9,9 @@
 
 ## In progress
 
-- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. The [experiment patch](advanced/boxedwine64-input-experiment.patch) applies to the pinned Boxedwine64 checkout before building. It compiled and reached the original notice on retry. A mouse click on OK left the notice open, so selecting the drawable alone did not fix input. The next runtime build logs the X11 destination for button and key events.
+- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. It reached the original notice, but clicking OK left the notice open. A runtime trace confirmed Chromium sent both the click and an Enter keypress to the X11 bridge. The target window only selected ExposureMask, so an updated experiment follows its parent chain looking for a window that selected the input event.
 - The user authorized dismissing the first-run terms dialog in the temporary offline test. Reaching the dialog confirms graphics but does not confirm input.
-- The Geometry Dash library is intended for `CloudWaddie/private-games` with `games.cloudwaddie.com`, after gameplay is confirmed. The repository is private and Pages is now enabled. GitHub's Pages API still denies the current integration access to its settings. Access-controlled GitHub Pages requires an Enterprise Cloud organization, so the personal repo's privacy does not protect deployed binaries.
+- The Geometry Dash library is maintained in the private repository with a static GitHub Pages workflow for `games.cloudwaddie.com`. The hosted build uses the same runtime launcher and supplies a same-origin archive in the engine's existing chunked format. The public toolkit has no game archives.
 
 ## Resume locally
 

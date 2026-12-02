@@ -82,7 +82,7 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
          neededZips().forEach(function (name) {
              if (zipDownloads[name]) return; // already in flight / cached
 -            zipDownloads[name] = fetchZipBytes(name, aggregateProgress);
-+            if (localBoot && name === APP_ZIP) {
++            if (localBoot && name === APP_ZIP && localBoot.bytes) {
 +                zipDownloads[name] = Promise.resolve(localBoot.bytes);
 +                localBoot.bytes = null;
 +            } else {
