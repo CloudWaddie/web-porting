@@ -16,16 +16,17 @@
      // Lazy rootfs (M7): don't
      // download wine64.zip (~196MB) up front — mount it FROM ITS URL. The C++
      // side (source/io/fszipurl.cpp) fetches 512KB block ranges on demand with
-@@ -118,7 +121,7 @@
-     // runner's own environment (see deploy-pages.yml — the gating smoke now
+@@ -119,7 +122,9 @@
      // certifies the ?lazy=0 escape hatch, and the non-gating lazy smoke
      // remains as the runner monitor).
--    var LAZY = param("lazy") !== "0";
-+    var LAZY = !localBoot && param("lazy") !== "0";
+     var LAZY = param("lazy") !== "0";
++    var APP_LAZY = !!localBoot && !localBoot.bytes && param("applazy") !== "0";
      var wineZipArg = "wine64.zip"; // replaced by a bw64url: spec in lazy mode
++    var appZipArg = APP_ZIP; // replaced by a bw64url: spec when the app archive is lazy
      // 32-bit Windows programs (M22): the i386 half of the same Debian wine
      // build (tools/rootfs64/build-wine32-zip.py). ALWAYS mounted lazily from
-@@ -158,10 +161,10 @@
+     // its URL when the site publishes it — a 64-bit-only session then only
+@@ -158,10 +163,10 @@
          SESSION = USE_PREFIX && opts.session !== false;
      }
      // Initial config from the URL (?boot / ?novideo / ?p / ?session).
@@ -38,7 +39,7 @@
      });
  
      // --- DOM hooks ----------------------------------------------------------
-@@ -170,7 +173,7 @@
+@@ -170,7 +175,7 @@
      var spinnerElement = document.getElementById("spinner");
  
      function setStatusText(text) {
@@ -47,7 +48,7 @@
      }
  
      // The env every prefix-using process shares. Identical HOME / WINEPREFIX /
-@@ -197,6 +200,8 @@
+@@ -197,6 +202,8 @@
          ];
          // TEMP D3D bring-up: ?winedbg=<channels> sets WINEDEBUG for the reload
          // (?session=0) path so we can see loaddll/d3d failures. Remove before ship.
@@ -56,20 +57,20 @@
          var wd = param("winedbg");
          if (wd) e.push("WINEDEBUG=" + wd);
          return e;
-@@ -219,7 +224,11 @@
+@@ -219,7 +226,11 @@
  
      // --- build the wine64 argv ----------------------------------------------
      function buildArguments() {
 -        var args = ["-root", ROOT, "-zip", GLIBC_ZIP, "-zip", wineZipArg];
 +        var args = ["-root", ROOT];
 +        if (localBoot) {
-+            args.push("-zip", SHIM_ZIP, "-zip", APP_ZIP, "-w", localBoot.directory);
++            args.push("-zip", SHIM_ZIP, "-zip", appZipArg, "-w", localBoot.directory);
 +        }
 +        args.push("-zip", GLIBC_ZIP, "-zip", wineZipArg);
          if (wine32ZipArg) args.push("-zip", wine32ZipArg);
          // The pre-booted prefix is a third overlay; mount it only when we'll use
          // it, so the bare --version / ?boot=1 paths stay byte-for-byte unchanged.
-@@ -258,7 +267,8 @@
+@@ -258,7 +269,8 @@
              // a populated prefix and does NOT run wineboot --init. (Legacy
              // reload-per-app path; ?session=0.)
              prefixEnv().forEach(function (kv) { args.push("-env", kv); });
@@ -79,7 +80,7 @@
          } else {
              // Bare wine64 --version (correctness boot, no prefix needed).
              args.push("-env", "WINEDLLPATH=/usr/lib/x86_64-linux-gnu/wine");
-@@ -350,11 +360,106 @@
+@@ -350,11 +362,106 @@
          });
      }
  
@@ -177,7 +178,7 @@
 +
      function dropBytesIntoVfs(name, bytes) {
 +        if (localBoot && localBoot.dynamicResolution && name === APP_ZIP) {
-+            bytes = patchGeometryDashResolution(bytes, localBoot.screenSize);
++            bytes = patchGeometryDashResolution(bytes, localBoot.gameScreenSize || localBoot.screenSize);
 +        }
          return whenFsReady().then(function (r) {
              try {
@@ -188,7 +189,7 @@
              } catch (e) {
                  console.log("createDataFile " + name + " failed: " + e);
                  throw e;
-@@ -390,40 +495,49 @@
+@@ -390,40 +497,49 @@
          return fetchChunkedBytes(name, onProgress);
      }
  
@@ -270,15 +271,18 @@
      }
  
      // --- start the rootfs downloads ------------------------------------------
-@@ -439,6 +553,7 @@
+@@ -439,6 +555,10 @@
          if (LAZY) names = [GLIBC_ZIP]; // wine64.zip mounts lazily from its URL
          if (USE_PREFIX) names.push(PREFIX_ZIP);
          if (EXTRA_ZIP) names.push(EXTRA_ZIP);
-+        if (localBoot) names.push(SHIM_ZIP, APP_ZIP);
++        if (localBoot) {
++            names.push(SHIM_ZIP);
++            if (!APP_LAZY) names.push(APP_ZIP);
++        }
          return names;
      }
  
-@@ -448,7 +563,7 @@
+@@ -448,10 +568,10 @@
      // split parts via the manifest (GitHub Pages). URLs are absolutized because
      // the sync XHR runs on pthread workers whose base URL is not the page's.
      function resolveLazyWineSpec() {
@@ -286,8 +290,30 @@
 +        var w32 = localBoot || param("wine32") === "0" ? Promise.resolve(null) :
              lazySpecFor(WINE32_ZIP).catch(function () { return null; });
          var w64 = LAZY ? lazySpecFor(WINE_ZIP) : Promise.resolve(null);
-         return Promise.all([w64, w32]).then(function (specs) {
-@@ -510,7 +625,12 @@
+-        return Promise.all([w64, w32]).then(function (specs) {
++        var wineSpecs = Promise.all([w64, w32]).then(function (specs) {
+             if (specs[0]) {
+                 wineZipArg = specs[0];
+                 console.log("lazy rootfs: wine64.zip will mount on demand (" + specs[0].split(";").length + " field(s))");
+@@ -460,6 +580,17 @@
+             console.log(specs[1] ? "lazy rootfs: wine32.zip (32-bit programs) will mount on demand"
+                                  : "wine32.zip not available: 32-bit programs disabled");
+         });
++        var appSpec = APP_LAZY ? lazySpecFor(APP_ZIP).then(function (spec) {
++            if (!spec) throw new Error("empty lazy app spec");
++            appZipArg = spec;
++            console.log("lazy rootfs: " + APP_ZIP + " will mount on demand (" + spec.split(";").length + " field(s))");
++        }).catch(function (err) {
++            console.log(APP_ZIP + ": lazy mount unavailable (" + err + ") — falling back to eager download");
++            return fetchZipBytes(APP_ZIP, aggregateProgress).then(function (bytes) {
++                return dropBytesIntoVfs(APP_ZIP, bytes);
++            });
++        }) : Promise.resolve(null);
++        return Promise.all([wineSpecs, appSpec]);
+     }
+     function lazySpecFor(zipName) {
+         var abs = function (u) { return new URL(u, window.location.href).href; };
+@@ -510,7 +641,12 @@
          if (!zipDownloads) zipDownloads = {};
          neededZips().forEach(function (name) {
              if (zipDownloads[name]) return; // already in flight / cached
@@ -301,7 +327,7 @@
              // Swallow here only to avoid unhandled-rejection console noise before
              // loadFilesystem chains on; IT surfaces the error to the user.
              zipDownloads[name].catch(function () {});
-@@ -1002,6 +1122,17 @@
+@@ -1002,6 +1138,17 @@
          if (document.fullscreenElement) { document.exitFullscreen(); return; }
          if (el && el.requestFullscreen) el.requestFullscreen().catch(function (e) { console.log("fullscreen: " + e); });
      };
@@ -319,7 +345,7 @@
      window.bw64LockMouse = function () {
          var c = document.getElementById("canvas");
          if (c && c.requestPointerLock) c.requestPointerLock();
-@@ -1110,7 +1241,7 @@
+@@ -1110,7 +1257,7 @@
          Promise.all(names.map(function (name) { return downloads[name]; }))
              .then(function (allBytes) {
                  // createDataFile is synchronous-cheap; do them in order. After a
@@ -328,7 +354,7 @@
                  // DROP the JS-side Uint8Array (M8): startZipDownloads kept it as
                  // an in-page-relaunch cache, but that doubled peak memory — each
                  // ~50-196MB zip was resident BOTH in MEMFS and in zipDownloads.
-@@ -1193,15 +1324,26 @@
+@@ -1193,15 +1340,27 @@
          window.Module = {
              arguments: [],
              canvas: canvas,
@@ -351,12 +377,13 @@
 +                    liveModule["ENV"] = liveModule["ENV"] || {};
 +                    liveModule["ENV"]["BW64_GLTRACE"] = (param("gltrace") || "1");
 +                    if (param("glrate") === "1") liveModule["ENV"]["BW64_GLRATE"] = "1";
++                    if (param("xwire") === "1") liveModule["ENV"]["BW64_XWIRE"] = "1";
 +                    if (localBoot && localBoot.screenSize) liveModule["ENV"]["BW64_SCREEN_SIZE"] = localBoot.screenSize;
 +                } catch (e) {}
                  // ?ripsample=1 turns on the guest RIP sampler + heartbeat (every ~2s
                  // dump each live thread's instruction-delta + rip + module) — used to
                  // locate where the D3D Present() thread spins/blocks. Off by default.
-@@ -1242,7 +1384,7 @@
+@@ -1242,7 +1401,7 @@
              var s = document.createElement("script");
              s.id = "boxedwine64-module-script";
              s.async = true;
@@ -365,7 +392,7 @@
              document.body.appendChild(s);
          }
          if (window.crossOriginIsolated || typeof window.crossOriginIsolated === "undefined") {
-@@ -1298,6 +1440,9 @@
+@@ -1298,6 +1457,9 @@
      function sessionReady() {
          return callExport("bw64_session_ready", [], []) === 1;
      }
@@ -375,7 +402,7 @@
      function lastSpawnedPid() {
          return callExport("bw64_last_spawned_pid", [], []) || 0;
      }
-@@ -1531,7 +1676,7 @@
+@@ -1531,7 +1693,7 @@
      // it during preRun BEFORE wine boots — restored files are then part of the
      // very first VFS scan (no post-boot cache registration needed) and shadow
      // the zip contents naturally. ?persist=0 disables both halves.

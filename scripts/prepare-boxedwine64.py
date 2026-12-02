@@ -17,12 +17,30 @@ ASSETS = {
     "glibc-rootfs64.zip": "1b3280c9868e39bc391141980c677b0e18b0b65c862896eefe313cb93918dd8f",
     "glibc-rootfs64.zip.manifest.json": "344bddf58e7a36d5b0dcbb5995931c9b2304d5d9a5ceea91aed2a9c1a7e63c36",
     "prefix64.zip": "edcad905f6c1b55b739b36bbcb532bc0612d97b77cef209511499284f955e119",
-    "prefix64.zip.manifest.json": "200422d41dadca21b615352222b17fd1e5607e8e35fe2ee135a7fa532841e912",
     "wine64.zip.manifest.json": "af35d61ed9ef1a779c0a1fa3b3a7048dffbbf6eb9386ddadb44a4109374a17e4",
     "wine64.zip.part000": "51d85632de7e249759bd51fb852494c3025b7c3e1707c3c9c538197d03ef1107",
     "wine64.zip.part001": "b5830180a7aa03e1548e8e34786774f524b6706dfc95c565d432fcf42448fb15",
     "wine64.zip.part002": "98ffc8b0e78ab41082bb2a1e73769856cc0109948455df9e38e38bb89e31d9bf",
 }
+
+TRIMMED_PREFIX_SHA256 = "7aa78f471f639ec2067b6695244d25d1b568cc8ec4399e3bac235ccc8f846e4e"
+
+
+def trim_prefix_archive(path):
+    # The upstream demonstration prefix carries duplicate HxD installers and a
+    # Doom WAD (~15 MB compressed). They are debugging/demo debris, not part of
+    # the Wine prefix Geometry Dash needs, so strip them before deployment.
+    trimmed = path.with_suffix(".trimmed.zip")
+    with ZipFile(path) as source, ZipFile(trimmed, "w", compression=ZIP_DEFLATED, compresslevel=9) as output:
+        for info in source.infolist():
+            lower = info.filename.lower()
+            if "hxd" in lower or lower.endswith("doom1.wad"):
+                continue
+            output.writestr(info, source.read(info))
+    trimmed.replace(path)
+    manifest = path.with_suffix(".zip.manifest.json")
+    size = path.stat().st_size
+    manifest.write_text(json.dumps({"name": path.name, "totalBytes": size, "chunkBytes": size, "parts": [path.name]}, separators=(",", ":")) + "\n")
 
 
 def digest(path):
@@ -75,7 +93,8 @@ def main():
 
         for name, expected in ASSETS.items():
             cached = DESTINATION / name
-            if cached.is_file() and digest(cached) == expected:
+            cache_digest = TRIMMED_PREFIX_SHA256 if name == "prefix64.zip" else expected
+            if cached.is_file() and digest(cached) == cache_digest:
                 continue
             fetched = stage / name
             if args.assets:
@@ -85,7 +104,16 @@ def main():
                     shutil.copyfileobj(response, output)
             if digest(fetched) != expected:
                 raise ValueError("Unexpected Boxedwine64 asset contents: " + name)
+            if name == "prefix64.zip":
+                trim_prefix_archive(fetched)
+                if digest(fetched) != TRIMMED_PREFIX_SHA256:
+                    raise ValueError("Unexpected trimmed prefix64.zip contents")
             fetched.replace(cached)
+
+        prefix = DESTINATION / "prefix64.zip"
+        if prefix.is_file():
+            size = prefix.stat().st_size
+            (DESTINATION / "prefix64.zip.manifest.json").write_text(json.dumps({"name": prefix.name, "totalBytes": size, "chunkBytes": size, "parts": [prefix.name]}, separators=(",", ":")) + "\n")
 
         for path in (launcher, overlay, manifest, build / "boxedwine64.js", build / "boxedwine64.wasm"):
             shutil.copyfile(path, DESTINATION / path.name)
