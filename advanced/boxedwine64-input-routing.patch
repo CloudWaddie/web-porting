@@ -1,0 +1,187 @@
+diff --git a/source/x11wire/xwireconnection.cpp b/source/x11wire/xwireconnection.cpp
+index 9a445f2..1d7b963 100644
+--- a/source/x11wire/xwireconnection.cpp
++++ b/source/x11wire/xwireconnection.cpp
+@@ -361,10 +361,12 @@ void XWireServerSocket::onPeerWrote() {
+ // ---------------------------------------------------------------------------
+ void XWireConnection::writeToClient(const void* data, uint32_t len) {
+     const uint8_t* p = (const uint8_t*)data;
++    std::lock_guard<std::mutex> lock(outMutex);
+     out.insert(out.end(), p, p + len);
+ }
+ 
+ void XWireConnection::flushReplies() {
++    std::lock_guard<std::mutex> lock(outMutex);
+     if (out.empty()) return;
+     const std::shared_ptr<XWireServerSocket>& peer = serverPeer;
+     if (peer) {
+@@ -2008,19 +2010,12 @@ void XWireConnection::onData() {
+         processOneRequest(reqScratch.data(), reqLen);
+         in.erase(in.begin(), in.begin() + reqLen);
+     }
+-    // Ride any pending host input out on this same wake (wine just talked to us,
+-    // so it'll read the socket again right away — events delivered now arrive
+-    // promptly without needing a separate writer thread).
+-    deliverInputEvents();
+     flushReplies();
+ }
+ 
+-// Drain host input from the sink and emit X11 input events to the focused
+-// (presented) window, honoring its event mask. Called on the guest thread from
+-// onData(). Only the connection that OWNS the presented window (its id falls in
+-// this connection's resource-id range) delivers input, so events aren't
+-// duplicated across the several connections sharing the global registry.
+-void XWireConnection::deliverInputEvents() {
++// Drain the input queue once, using the connection that owns the displayed
++// drawable. Deliver to the connection that owns the selected event window.
++void XWireConnection::deliverInputEvents(const std::vector<std::shared_ptr<XWireConnection>>& clients) {
+     if (!g_xwirePresentSink) return;
+     XWireServer& srv = XWireServer::instance();
+     uint32_t pw;
+@@ -2028,6 +2023,12 @@ void XWireConnection::deliverInputEvents() {
+     {
+         std::lock_guard<std::mutex> lk(srv.regMutex);
+         pw = srv.presentWindow;
++        // OpenGL can update the canvas before the GDI compositor changes
++        // its base window. Send input to the window whose frame is displayed.
++        const auto gl = srv.windows.find(srv.glPresentDrawable);
++        if (gl != srv.windows.end() && gl->second.mapped && !gl->second.isRoot) {
++            pw = gl->first;
++        }
+         if (!pw) return;
+         // Owner check: the presented (base) window's id base must match ours, so
+         // only one connection drains the shared host input queue.
+@@ -2087,14 +2088,38 @@ void XWireConnection::deliverInputEvents() {
+                     }
+                 }
+             }
+-            auto it = srv.windows.find(target);
+-            if (it != srv.windows.end()) mask = it->second.eventMask;
++            // Wine's OpenGL child can select only ExposureMask. Walk to the
++            // nearest ancestor interested in the browser's input event.
++            auto current = srv.windows.find(target);
++            if (current != srv.windows.end()) mask = current->second.eventMask;
++            int16_t parentX = tgtX, parentY = tgtY;
++            for (int depth = 0; current != srv.windows.end() && depth < 64; ++depth) {
++                const XWireWindow& window = current->second;
++                if (window.isRoot) break;
++                if (window.eventMask & wantMask) {
++                    target = current->first;
++                    mask = window.eventMask;
++                    tgtX = parentX;
++                    tgtY = parentY;
++                    break;
++                }
++                parentX -= window.x;
++                parentY -= window.y;
++                current = srv.windows.find(window.parent);
++            }
++        }
++
++        XWireConnection* recipient = this;
++        if ((target & ~clientIdMask) != clientIdBase) {
++            recipient = nullptr;
++            for (const auto& client : clients) {
++                if (client->clientIdBase == (target & ~clientIdMask)) {
++                    recipient = client.get();
++                    break;
++                }
++            }
++            if (!recipient) continue;
+         }
+-        // Only this connection's own windows can be delivered to from here (each
+-        // connection writes events to its own client socket). If the topmost hit
+-        // belongs to another connection, that connection's own pump will service
+-        // it; skip here to avoid writing a foreign window id down our socket.
+-        if ((target & ~clientIdMask) != clientIdBase) continue;
+ 
+         // event-x/y are relative to the TARGET window: host coord minus the
+         // target's host origin (target root origin minus base origin).
+@@ -2106,16 +2131,17 @@ void XWireConnection::deliverInputEvents() {
+         // Announce EnterNotify when the pointer crosses into a new target window;
+         // winex11 tracks the pointer window via crossing events (a click without
+         // it defocuses the control / menus don't track).
+-        if (enteredWindow != target) {
+-            sendCrossing(target, true, (int16_t)local.x, (int16_t)local.y);
+-            enteredWindow = target;
++        if (!isKey && recipient->enteredWindow != target) {
++            recipient->sendCrossing(target, true, (int16_t)local.x, (int16_t)local.y);
++            recipient->enteredWindow = target;
+         }
+         if (getenv("BW64_XWIRE")) {
+             klog_fmt("XWire input: deliver code=%d detail=%d host(%d,%d)->win(%d,%d) to win=0x%x (mask=0x%x)",
+                      (int)code, (int)ev.detail, (int)ev.x, (int)ev.y,
+                      (int)local.x, (int)local.y, (unsigned)target, (unsigned)mask);
+         }
+-        sendInputEvent(code, target, local, tgtX, tgtY);
++        recipient->sendInputEvent(code, target, local, tgtX, tgtY);
++        if (recipient != this) recipient->flushReplies();
+     }
+ }
+ 
+diff --git a/source/x11wire/xwireconnection.h b/source/x11wire/xwireconnection.h
+index a8ecec8..9da3278 100644
+--- a/source/x11wire/xwireconnection.h
++++ b/source/x11wire/xwireconnection.h
+@@ -19,7 +19,9 @@
+ #include "kunixsocket.h"
+ #include "xwirepresent.h"
+ 
++#include <atomic>
+ #include <memory>
++#include <mutex>
+ #include <unordered_map>
+ #include <vector>
+ #include <array>
+@@ -122,11 +124,12 @@ public:
+     // window. Mirrors the 32-bit XWindow::crossingNotify.
+     void sendCrossing(uint32_t window, bool enter, int16_t x, int16_t y);
+ 
+-    // Drain any queued host input to the client and flush, even with no incoming
+-    // request. Called by XWireServer::pumpInput from the main-thread present tick
+-    // so an idle app still receives keystrokes/clicks. flushReplies' writeNative
+-    // path is the thread-safe client-wakeup (same as onPeerWrote).
+-    void pumpInputAndFlush() { deliverInputEvents(); flushReplies(); }
++    // Drain host input from the main-thread tick. A drawable and its parent
++    // can be owned by different X connections.
++    void pumpInputAndFlush(const std::vector<std::shared_ptr<XWireConnection>>& clients) {
++        deliverInputEvents(clients);
++        flushReplies();
++    }
+ 
+     // Tell this connection's client it lost a selection (SelectionClear, code
+     // 29) — sent when the HOST clipboard takes over so wine stops preferring
+@@ -146,9 +149,10 @@ private:
+ 
+     bool handshakeDone = false;
+     bool bigEndian = false;             // client byte order
+-    uint16_t sequence = 0;              // last-processed request sequence
++    std::atomic<uint16_t> sequence{0};              // last-processed request sequence
+ 
+     // Pending outbound bytes, flushed to the socket in one shot per onData().
++    std::mutex outMutex;
+     std::vector<uint8_t> out;
+ 
+     // Inbound assembly buffer (a request may straddle recvBuffer chunks).
+@@ -215,7 +219,7 @@ private:
+                      const std::vector<std::pair<int16_t,int16_t>>& pts);
+ 
+     // Host input -> X11 wire events (Phase 2c input path).
+-    void deliverInputEvents();
++    void deliverInputEvents(const std::vector<std::shared_ptr<XWireConnection>>& clients);
+     void sendInputEvent(uint8_t code, uint32_t window, const XWireInputEvent& ev,
+                         int16_t winX, int16_t winY);
+     std::unordered_map<std::string, uint32_t> atoms;   // name -> atom id
+diff --git a/source/x11wire/xwireserver.cpp b/source/x11wire/xwireserver.cpp
+index 71aef6f..1a83298 100644
+--- a/source/x11wire/xwireserver.cpp
++++ b/source/x11wire/xwireserver.cpp
+@@ -407,7 +407,7 @@ void XWireServer::pumpInput() {
+             }
+         }
+     }
+-    for (auto& c : snapshot) c->pumpInputAndFlush();
++    for (auto& c : snapshot) c->pumpInputAndFlush(snapshot);
+ }
+ 
+ // --- clipboard bridge shims (called from wine64session.cpp exports) ---------
