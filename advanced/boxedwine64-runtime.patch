@@ -1,8 +1,15 @@
 diff --git a/include/cpu64.h b/include/cpu64.h
-index 812c33c2..2c0bb22b 100644
+index 812c33c2..c4a71e77 100644
 --- a/include/cpu64.h
 +++ b/include/cpu64.h
-@@ -268,6 +268,11 @@ private:
+@@ -262,12 +262,18 @@ private:
+         U64 ripTarget = 0;
+     };
+     enum BKind : U8 {
+-        BK_MOV_RM_R, BK_MOV_R_RM, BK_ALU_RM_R, BK_ALU_R_RM,
++        BK_MOV_RM_R, BK_MOV_R_RM, BK_MOV_R_R, BK_ALU_RM_R, BK_ALU_R_RM,
+         BK_ALU_RM_IMM, BK_SHIFT_IMM, BK_IMUL_R_RM, BK_JCC8,
+         BK_TEST_RM_R, BK_LEA, BK_MOV_RM_IMM, BK_MOV_R_IMM, BK_PUSH, BK_POP,
          BK_MOVZX, BK_MOVSX, BK_MOVSXD,          // sub = source size (1/2/4)
          BK_TEST_RM_IMM, BK_INCDEC, BK_PUSH_RM, BK_NOP, BK_SHIFT_CL,
          BK_MOV128_LD, BK_MOV128_ST, BK_PLOGIC, BK_PCMPEQ, BK_PMOVMSKB,  // SSE (sub = op2 / elem bits)
@@ -10,41 +17,73 @@ index 812c33c2..2c0bb22b 100644
 +        BK_FP_SS, BK_FP_SD, BK_UCOMISS, BK_UCOMISD,
 +        BK_CVTSS_SD, BK_CVTSI_FP, BK_CVTFP_SI,
 +        BK_MOVD_TO_XMM, BK_MOVD_FROM_XMM, BK_MOVQ_XMM_LD,
++        BK_FP_PS, BK_SHUFPS, BK_UNARY, BK_CDQ,
 +        BK_CMOV, BK_SETCC,
          BK_CALL, BK_RET, BK_JMP, BK_CALL_IND, BK_JMP_IND   // terminators (keep last)
      };
      struct BRec {
-@@ -284,8 +289,8 @@ private:
+@@ -276,6 +282,7 @@ private:
+         U8  sub = 0;           // aluOp / shift sub-op / jcc condition
+         U8  rexPresent = 0;
+         U8  len = 0;           // full instruction byte length
++        U8  noFlags = 0;       // dead-flag elimination: skip flag computation
+         BRecipe mr;
+         U64 imm = 0;           // finalized immediate (sign/mask applied at build)
+         S32 jccDelta = 0;
+@@ -284,8 +291,8 @@ private:
      // block is ~3-4 records, so fixed-size slots wasted most of their space
      // and forced a tiny table). When the arena fills, the epoch bumps — every
      // block becomes stale at once — and the cursor restarts at 0.
 -    static constexpr U32 BBLOCK_MAX_RECS = 32;
 -    static constexpr U32 BBLOCK_ARENA_RECS = 16384;
 +    static constexpr U32 BBLOCK_MAX_RECS = 64;
-+    static constexpr U32 BBLOCK_ARENA_RECS = 262144;
++    static constexpr U32 BBLOCK_ARENA_RECS = 524288;
      struct BBlock {
          U64 startRip = 0;      // 0 = empty slot
          U64 page0 = 0, page1 = 0;
-@@ -294,12 +299,12 @@ private:
+@@ -293,13 +300,19 @@ private:
+         U32 epoch = 0;
          U32 recOff = 0;        // first record in blockArena
          U16 n = 0;
++        U32 lastValidatedWriteGen = 0xFFFFFFFFu;
++        U64 nextRip0 = 0, nextRip1 = 0;
++        BBlock* next0 = nullptr;
++        BBlock* next1 = nullptr;
      };
 -    static constexpr U32 BBLOCK_SLOTS = 4096;
-+    static constexpr U32 BBLOCK_SLOTS = 65536;
++    static constexpr U32 BBLOCK_SLOTS = 65536; // 32768 buckets x 2-way set associative
      std::unique_ptr<BBlock[]> blockTable;      // lazily allocated
      std::unique_ptr<BRec[]> blockArena;
      U32 blockArenaCursor = 0;
      U32 blockEpoch = 1;
 -    U64 blockNegCache[1024] = {};              // rips known not to block
++    U32 blockEvictToggle = 0;
 +    U64 blockNegCache[4096] = {};              // rips known not to block
++    BBlock* lastExecBlock = nullptr;
      U64 blockStatsExec = 0, blockStatsInsn = 0, blockStatsBuilt = 0;
      U64 bsFlushedExec = 0, bsFlushedInsn = 0, bsFlushedBuilt = 0, bsFlushedTotal = 0;
      void blockStatsMaybeReport();
+@@ -317,6 +330,7 @@ private:
+     U64  blockRegRead(U8 idx, U32 size, bool rexPresent);
+     static bool blockRecMayWrite(const BRec& rec);
+     U32  tryBlockStep(U64 maxInsn = ~0ULL);   // probe/build/exec; 0 = interpret
++    U64  runBlockChain(U64 budget);           // tight chained block loop up to budget insns
+ #endif
+ 
+     // Read prefixes starting at rip; advance an internal cursor. Returns
 diff --git a/include/kmemory64.h b/include/kmemory64.h
-index aa2b2fef..7556d606 100644
+index aa2b2fef..e1bd6c18 100644
 --- a/include/kmemory64.h
 +++ b/include/kmemory64.h
-@@ -93,6 +93,24 @@ struct K64Page {
+@@ -67,6 +67,7 @@ struct K64Page {
+     // same file page, so wineserver's writes are visible to clients and vice
+     // versa. We must NOT delete[] or reallocate a borrowed buffer.
+     bool dataShared = false;
++    bool hasBlocks = false;
+     ~K64Page() { if (!dataShared) delete[] data; }
+     // Allocate + zero the backing buffer on first write/commit. Idempotent.
+     U8* commit() {
+@@ -93,6 +94,25 @@ struct K64Page {
      bool committed() const { return data != nullptr; }
  };
  
@@ -64,12 +103,13 @@ index aa2b2fef..7556d606 100644
 +extern bool g_k64DebugWriteHooks;
 +#ifdef BOXEDWINE_BLOCK_CACHE_INFRA
 +extern std::atomic<U32> g_k64BlockPageGen[4096];
++extern std::atomic<U32> g_k64AnyBlockWriteGen;
 +#endif
 +
  class KMemory64 {
  public:
      explicit KMemory64(KProcess* process);
-@@ -168,16 +186,91 @@ public:
+@@ -168,16 +188,91 @@ public:
      void memcpyFromGuest(void* dst, U64 srcGuest, U64 len);
      void memsetGuest(U64 dstGuest, U8 value, U64 len);
  
@@ -171,17 +211,24 @@ index aa2b2fef..7556d606 100644
  
      // Stable host pointer for a guest address range. The page backing store
      // is a per-page unique_ptr<K64Page> whose data[] never moves for the life
-@@ -220,7 +313,9 @@ public:
+@@ -219,10 +314,13 @@ public:
+     // invalidation, never a stale block) so this object's hot-member layout
      // is untouched. The gate/check helpers are defined there too.
      static U32  blockSlot(U64 pageNum) { return (U32)((pageNum ^ (pageNum >> 12)) & 4095); }
-     static void blockPageRegister(U64 pageNum);   // mark page as holding blocks
+-    static void blockPageRegister(U64 pageNum);   // mark page as holding blocks
 -    static U32  blockPageGenOf(U64 pageNum);
+-    static void noteGuestWrite(U64 pageNum);
+-    static void noteGuestWriteRange(U64 addr, U64 len);
++    static void blockPageRegister(U64 pageNum);   // legacy global mark
++    void registerBlockPage(U64 pageNum);          // exact per-page mark (zero hash collisions)
 +    static inline U32 blockPageGenOf(U64 pageNum) {
 +        return g_k64BlockPageGen[blockSlot(pageNum)].load(std::memory_order_relaxed);
 +    }
-     static void noteGuestWrite(U64 pageNum);
-     static void noteGuestWriteRange(U64 addr, U64 len);
++    void noteGuestWrite(U64 pageNum);
++    void noteGuestWriteRange(U64 addr, U64 len);
  #else
+     // Compiled out (measured ~4% on cpu_bench from code-layout displacement
+     // alone — pay it only when the Phase 2 block executor buys it back).
 diff --git a/platform/sdl/kdspaudio.cpp b/platform/sdl/kdspaudio.cpp
 index 70acdd23..1878f8f1 100644
 --- a/platform/sdl/kdspaudio.cpp
@@ -218,22 +265,70 @@ index 76726bab..9af195c1 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..cb5a4123 100644
+index f8d6017f..5978660b 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
-@@ -7636,6 +7636,11 @@ void CPU64::run() {
-             U32 bn = tryBlockStep();
+@@ -7633,7 +7633,8 @@ void CPU64::run() {
+         }
+ #ifdef BOXEDWINE_BLOCK_EXEC
+         {
+-            U32 bn = tryBlockStep();
++            U64 budget = (nextPoll > instructionCount) ? (nextPoll - instructionCount) : 1;
++            U64 bn = runBlockChain(budget);
              if (bn) {
                  instructionCount += bn;
-+                while (!yield && instructionCount < nextPoll) {
-+                    U32 bn2 = tryBlockStep();
-+                    if (!bn2) break;
-+                    instructionCount += bn2;
-+                }
                  if (instructionCount >= nextPoll) {
-                     nextPoll = instructionCount + 0x10000;
-                     if (thread && thread->terminating) break;
-@@ -7807,7 +7812,7 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7688,12 +7689,29 @@ void CPU64::run() {
+ 
+ #ifdef BOXEDWINE_BLOCK_EXEC
+ static std::atomic<U64> g_bsBuilt{0}, g_bsExec{0}, g_bsInsn{0}, g_bsTotal{0}, g_bsNextReport{100000000ULL};
++static std::atomic<U64> g_bsEpochBumps{0};
+ static std::atomic<U64> g_bsEndOp[512];
+ static bool g_blockFuzzPlantBug = false;
+ static int bw64BlockStatsLevel() {
+     static int level = [] { const char* e = std::getenv("BW64_BLOCKSTATS"); return e ? std::atoi(e) : 0; }();
+     return level;
+ }
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_cpu_stat(int which) {
++    switch (which) {
++        case 0: return (double)g_bsTotal.load(std::memory_order_relaxed);
++        case 1: return (double)g_bsInsn.load(std::memory_order_relaxed);
++        case 2: return (double)g_bsBuilt.load(std::memory_order_relaxed);
++        case 3: return (double)g_bsExec.load(std::memory_order_relaxed);
++        case 4: return (double)g_bsEpochBumps.load(std::memory_order_relaxed);
++        case 5: return (double)g_k64AnyBlockWriteGen.load(std::memory_order_relaxed);
++        case 6: return (double)g_k64DTlbGen.load(std::memory_order_relaxed);
++        default:
++            if (which >= 100 && which < 612) return (double)g_bsEndOp[which - 100].load(std::memory_order_relaxed);
++            return 0.0;
++    }
++}
++#endif
+ 
+ // ---- Phase 2 prototype implementation (see cpu64.h). Semantics of every
+ // record kind are copied from the interpreter bodies below — same helpers
+@@ -7779,6 +7797,7 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+     if (blockArenaCursor + BBLOCK_MAX_RECS > BBLOCK_ARENA_RECS) {
+         blockArenaCursor = 0;
+         blockEpoch++;                      // invalidates every existing block
++        g_bsEpochBumps.fetch_add(1, std::memory_order_relaxed);
+     }
+     b.recOff = blockArenaCursor;
+     BRec* recs = &blockArena[b.recOff];
+@@ -7795,10 +7814,7 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+         }
+         rip = savedRip;
+         U8 op = fetchByte(r + opOff);
+-        if (bw64BlockStatsLevel() >= 2) {
+-            // provisional: overwritten each iteration, counted once at the end
+-            endOp = (op == 0x0F) ? (0x100 | fetchByte(r + opOff + 1)) : op;
+-        }
++        endOp = (op == 0x0F) ? (0x100 | fetchByte(r + opOff + 1)) : op;
+         if (p.lock) break;
+         bool rexW = (p.rex & 0x08) != 0;
+         U8 size = rexW ? 8 : 4;
+@@ -7807,7 +7823,7 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
          rec.size = size;
          rec.rexPresent = (p.rex != 0) ? 1 : 0;
  
@@ -242,7 +337,7 @@ index f8d6017f..cb5a4123 100644
          // operand-size/rep). Conditions mirror the interpreter's 0F handlers.
          if (op == 0x0F) {
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -7816,16 +7821,30 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7816,16 +7832,40 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  ((op2 == 0x6F || op2 == 0x7F) && (p.osize16 || p.rep == 0xF3));
              bool sse66 = p.osize16 && !p.rep;
              int kind = -1;
@@ -252,6 +347,16 @@ index f8d6017f..cb5a4123 100644
 +            else if (p.rep == 0xF2 && (op2 == 0x10 || op2 == 0x11)) kind = (op2 == 0x11) ? BK_MOVSD_ST : BK_MOVSD_LD;
 +            else if (p.rep == 0xF3 && (op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E || op2 == 0x51 || op2 == 0x5D || op2 == 0x5F)) kind = BK_FP_SS;
 +            else if (p.rep == 0xF2 && (op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E || op2 == 0x51 || op2 == 0x5D || op2 == 0x5F)) kind = BK_FP_SD;
++            else if (!p.rep && !p.osize16 && (op2 == 0x58 || op2 == 0x59 || op2 == 0x5C || op2 == 0x5E || op2 == 0x5D || op2 == 0x5F)) kind = BK_FP_PS;
++            else if (!p.rep && !p.osize16 && op2 == 0xC6) {
++                if (!decodeModRMRecipe(r + opOff + 2, p, 1, rec.mr)) break;
++                rec.kind = BK_SHUFPS;
++                rec.sub = fetchByte(r + opOff + 2 + rec.mr.length);
++                rec.len = (U8)(opOff + 2 + rec.mr.length + 1);
++                b.n++;
++                r += rec.len;
++                continue;
++            }
 +            else if (!p.rep && !p.osize16 && (op2 == 0x2E || op2 == 0x2F)) kind = BK_UCOMISS;
 +            else if (sse66 && (op2 == 0x2E || op2 == 0x2F)) kind = BK_UCOMISD;
 +            else if ((p.rep == 0xF3 || p.rep == 0xF2) && op2 == 0x5A) { kind = BK_CVTSS_SD; sub = (p.rep == 0xF3) ? 0 : 1; }
@@ -275,10 +380,63 @@ index f8d6017f..cb5a4123 100644
                  rec.len = (U8)(opOff + 2 + rec.mr.length);
                  b.n++;
                  r += rec.len;
-@@ -8042,6 +8061,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7836,7 +7876,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+ 
+         if (op == 0x89 || op == 0x8B) {
+             if (!decodeModRMRecipe(r + opOff + 1, p, 0, rec.mr)) break;
+-            rec.kind = (op == 0x89) ? BK_MOV_RM_R : BK_MOV_R_RM;
++            if (rec.mr.isReg) {
++                rec.kind = BK_MOV_R_R;
++                if (op == 0x8B) {
++                    // normalize: rmIndex = dst, regField = src
++                    U8 dst = rec.mr.regField;
++                    rec.mr.regField = rec.mr.rmIndex;
++                    rec.mr.rmIndex = dst;
++                }
++            } else {
++                rec.kind = (op == 0x89) ? BK_MOV_RM_R : BK_MOV_R_RM;
++            }
+             rec.len = (U8)(opOff + 1 + rec.mr.length);
+         } else if (op <= 0x3D && ((op & 0x06) != 0x06) && (op & 0x7) <= 3) {
+             U8 form = op & 0x7;
+@@ -8042,6 +8092,51 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
              rec.kind = BK_MOVSXD;
              rec.sub = 4;
              rec.len = (U8)(opOff + 1 + rec.mr.length);
++        } else if (op == 0x98 || op == 0x99) {
++            rec.kind = BK_CDQ;
++            rec.sub = op;
++            rec.len = (U8)(opOff + 1);
++        } else if (op == 0xF7) {
++            U8 modrm = fetchByte(r + opOff + 1);
++            U8 regOp = (modrm >> 3) & 7;
++            if (regOp == 0 || regOp == 1) {
++                if (!decodeModRMRecipe(r + opOff + 1, p, 4, rec.mr)) break;
++                rec.kind = BK_TEST_RM_IMM;
++                S32 imm32 = (S32)fetchDword(r + opOff + 1 + rec.mr.length);
++                rec.imm = (size == 8) ? (U64)(S64)imm32 : (U64)(U32)imm32;
++                rec.len = (U8)(opOff + 1 + rec.mr.length + 4);
++            } else if (regOp == 2 || regOp == 3) {
++                if (!decodeModRMRecipe(r + opOff + 1, p, 0, rec.mr)) break;
++                rec.kind = BK_UNARY;
++                rec.sub = regOp;
++                rec.len = (U8)(opOff + 1 + rec.mr.length);
++            } else {
++                break;
++            }
++        } else if (op == 0x69 || op == 0x6B) {
++            U32 immLen = (op == 0x6B) ? 1 : 4;
++            if (!decodeModRMRecipe(r + opOff + 1, p, immLen, rec.mr)) break;
++            rec.kind = BK_IMUL_R_RM;
++            rec.sub = 1; // flag: multiply r/m by rec.imm instead of regField
++            if (op == 0x6B) {
++                S8 imm8 = (S8)fetchByte(r + opOff + 1 + rec.mr.length);
++                rec.imm = (U64)(S64)imm8;
++            } else {
++                S32 imm32 = (S32)fetchDword(r + opOff + 1 + rec.mr.length);
++                rec.imm = (U64)(S64)imm32;
++            }
++            rec.len = (U8)(opOff + 1 + rec.mr.length + immLen);
 +        } else if (op == 0x0F && fetchByte(r + opOff + 1) >= 0x40 && fetchByte(r + opOff + 1) <= 0x4F) {
 +            if (!decodeModRMRecipe(r + opOff + 2, p, 0, rec.mr)) break;
 +            rec.kind = BK_CMOV;
@@ -293,18 +451,269 @@ index f8d6017f..cb5a4123 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8085,6 +8115,7 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8063,14 +8158,50 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+     if (b.n < 2) {
+         return false;                               // not worth a block
+     }
++    // Backward dead-flag elimination: if an ALU op's flags are guaranteed to be
++    // completely overwritten by a later op in the same block before any reader,
++    // mark noFlags=1 to skip flag computation at execution time.
++    bool flagsLive = true;
++    for (int i = (int)b.n - 1; i >= 0; i--) {
++        BRec& ri = recs[i];
++        switch (ri.kind) {
++            case BK_JCC8: case BK_CMOV: case BK_SETCC:
++                flagsLive = true;
++                break;
++            case BK_ALU_RM_R: case BK_ALU_R_RM: case BK_ALU_RM_IMM:
++                if (ri.sub == 2 || ri.sub == 3) { // ADC/SBB read CF
++                    flagsLive = true;
++                } else {
++                    if (!flagsLive && ri.sub != 7) ri.noFlags = 1;
++                    flagsLive = false; // ADD/OR/AND/SUB/XOR/CMP overwrite all 6 flags
++                }
++                break;
++            case BK_TEST_RM_R: case BK_TEST_RM_IMM:
++            case BK_UCOMISS: case BK_UCOMISD:
++                flagsLive = false; // overwrite all 6 flags
++                break;
++            case BK_INCDEC:
++                // INC/DEC preserve CF; safe to elide only if all flags are dead
++                if (!flagsLive) ri.noFlags = 1;
++                break;
++            case BK_SHIFT_IMM: case BK_SHIFT_CL:
++                // shift count 0 leaves flags untouched, so keep flagsLive as-is
++                break;
++            default:
++                break;
++        }
++    }
+     // Register + snapshot page generations (register FIRST so no write can
+     // slip between the gen read and future executions unnoticed).
+     b.page0 = startRip >> 12;
+     b.page1 = (r - 1) >> 12;
+-    KMemory64::blockPageRegister(b.page0);
+-    if (b.page1 != b.page0) KMemory64::blockPageRegister(b.page1);
++    memory->registerBlockPage(b.page0);
++    if (b.page1 != b.page0) memory->registerBlockPage(b.page1);
+     b.gen0 = KMemory64::blockPageGenOf(b.page0);
+     b.gen1 = KMemory64::blockPageGenOf(b.page1);
++    b.lastValidatedWriteGen = g_k64AnyBlockWriteGen.load(std::memory_order_relaxed);
++    b.nextRip0 = 0; b.nextRip1 = 0;
++    b.next0 = nullptr; b.next1 = nullptr;
+     b.startRip = startRip;
+     b.epoch = blockEpoch;
+     blockArenaCursor += b.n;
+@@ -8085,6 +8216,8 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
 +    case BK_MOVSS_ST: case BK_MOVSD_ST: case BK_MOVD_FROM_XMM: case BK_SETCC:
++    case BK_UNARY:
          return !rec.mr.isReg;
      default:
          return false;   // terminators return before this check; loads/regs can't write
-@@ -8277,6 +8308,218 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
-             rip += rec.len;
+@@ -8099,16 +8232,23 @@ inline U64 CPU64::blockRegRead(U8 idx, U32 size, bool rexPresent) {
+ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+     U32 executed = 0;
+     const BRec* recs = &blockArena[b.recOff];
++    U64 localRip = rip;
+     for (U16 i = 0; i < b.n && executed < maxInsn; i++) {
+         const BRec& rec = recs[i];
+         bool rexPresent = rec.rexPresent != 0;
+         U32 size = rec.size;
+         switch (rec.kind) {
++        case BK_MOV_R_R: {
++            if (size == 4) reg[rec.mr.rmIndex].setU32(reg[rec.mr.regField].u32);
++            else reg[rec.mr.rmIndex].setU64(reg[rec.mr.regField].u64);
++            localRip += rec.len;
++            break;
++        }
+         case BK_MOV_RM_R: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 src = blockRegRead(m.regField, size, rexPresent);
+             storeRM(m, size, src, rexPresent);
+-            rip += rec.len;
++            localRip += rec.len;
              break;
          }
+         case BK_MOV_R_RM: {
+@@ -8117,30 +8257,50 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             if (size == 1) writeReg8(m.regField, (U8)val, rexPresent);
+             else if (size == 4) reg[m.regField].setU32((U32)val);
+             else reg[m.regField].setU64(val);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_ALU_RM_R: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 a = loadRM(m, size, rexPresent);
+             U64 bv = blockRegRead(m.regField, size, rexPresent);
+-            runAlu(rec.sub, size, true, a, bv, m, rexPresent);
+-            rip += rec.len;
++            if (rec.noFlags) {
++                U64 r = (rec.sub == 0) ? (a + bv) : (rec.sub == 1) ? (a | bv) :
++                        (rec.sub == 4) ? (a & bv) : (rec.sub == 5) ? (a - bv) : (a ^ bv);
++                storeRM(m, size, r, rexPresent);
++            } else {
++                runAlu(rec.sub, size, true, a, bv, m, rexPresent);
++            }
++            localRip += rec.len;
+             break;
+         }
+         case BK_ALU_R_RM: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 a = blockRegRead(m.regField, size, rexPresent);
+             U64 bv = loadRM(m, size, rexPresent);
+-            runAlu(rec.sub, size, false, a, bv, m, rexPresent);
+-            rip += rec.len;
++            if (rec.noFlags) {
++                U64 r = (rec.sub == 0) ? (a + bv) : (rec.sub == 1) ? (a | bv) :
++                        (rec.sub == 4) ? (a & bv) : (rec.sub == 5) ? (a - bv) : (a ^ bv);
++                if (size == 1) writeReg8(m.regField, (U8)r, rexPresent);
++                else if (size == 4) reg[m.regField].setU32((U32)r);
++                else reg[m.regField].setU64(r);
++            } else {
++                runAlu(rec.sub, size, false, a, bv, m, rexPresent);
++            }
++            localRip += rec.len;
+             break;
+         }
+         case BK_ALU_RM_IMM: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 a = loadRM(m, size, rexPresent);
+-            runAlu(rec.sub, size, true, a, rec.imm, m, rexPresent);
+-            rip += rec.len;
++            if (rec.noFlags) {
++                U64 r = (rec.sub == 0) ? (a + rec.imm) : (rec.sub == 1) ? (a | rec.imm) :
++                        (rec.sub == 4) ? (a & rec.imm) : (rec.sub == 5) ? (a - rec.imm) : (a ^ rec.imm);
++                storeRM(m, size, r, rexPresent);
++            } else {
++                runAlu(rec.sub, size, true, a, rec.imm, m, rexPresent);
++            }
++            localRip += rec.len;
+             break;
+         }
+         case BK_SHIFT_CL:
+@@ -8151,12 +8311,12 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             U64 res = doShift(rflags, rec.sub, v, count, size);
+             if (count != 0) storeRM(m, size, res, rexPresent);
+             else if (size == 4 && m.isReg) reg[m.rmIndex].setU32((U32)v);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_IMUL_R_RM: {
+             ModRM m = resolveRecipe(rec.mr);
+-            U64 a = (size == 4) ? (U64)reg[m.regField].u32 : reg[m.regField].u64;
++            U64 a = rec.sub ? rec.imm : ((size == 4) ? (U64)reg[m.regField].u32 : reg[m.regField].u64);
+             U64 bv = loadRM(m, size, rexPresent);
+             S64 sa, sb;
+             if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
+@@ -8170,7 +8330,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             if (overflow) rflags |= X64_CF | X64_OF;
+             if (size == 4) reg[m.regField].setU32((U32)res);
+             else reg[m.regField].setU64(res);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_TEST_RM_R: {
+@@ -8178,37 +8338,39 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             U64 a = loadRM(m, size, rexPresent);
+             U64 bv = blockRegRead(m.regField, size, rexPresent);
+             flagsLogic(rflags, a & bv, size);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_TEST_RM_IMM: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 a = loadRM(m, size, rexPresent);
+             flagsLogic(rflags, a & rec.imm, size);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_INCDEC: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 a = loadRM(m, size, rexPresent);
+             U64 res = (rec.sub == 0) ? a + 1 : a - 1;
+-            U32 savedCF = rflags & X64_CF;
+-            if (rec.sub == 0) flagsAdd(rflags, a, 1, res, size);
+-            else              flagsSub(rflags, a, 1, res, size);
+-            rflags = (rflags & ~X64_CF) | savedCF;
+-            if (g_blockFuzzPlantBug && rec.sub == 0) rflags ^= X64_CF;
++            if (!rec.noFlags) {
++                U32 savedCF = rflags & X64_CF;
++                if (rec.sub == 0) flagsAdd(rflags, a, 1, res, size);
++                else              flagsSub(rflags, a, 1, res, size);
++                rflags = (rflags & ~X64_CF) | savedCF;
++                if (g_blockFuzzPlantBug && rec.sub == 0) rflags ^= X64_CF;
++            }
+             storeRM(m, size, res, rexPresent);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_PUSH_RM: {
+             ModRM m = resolveRecipe(rec.mr);
+             push64(loadRM(m, 8, rexPresent));
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_NOP: {
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOV128_LD: {
+@@ -8219,7 +8381,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+                 xmm[m.regField].lo = memory->readq(m.effAddr);
+                 xmm[m.regField].hi = memory->readq(m.effAddr + 8);
+             }
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOV128_ST: {
+@@ -8230,7 +8392,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+                 memory->writeq(m.effAddr,     xmm[m.regField].lo);
+                 memory->writeq(m.effAddr + 8, xmm[m.regField].hi);
+             }
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_PLOGIC: {
+@@ -8245,7 +8407,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+                 case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
+                 default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
+             }
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_PCMPEQ: {
+@@ -8262,7 +8424,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             }
+             xmm[m.regField].lo = outLo;
+             xmm[m.regField].hi = outHi;
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_PMOVMSKB: {
+@@ -8274,81 +8436,351 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+                 if (hi & (1ULL << (i * 8 + 7))) msk |= (1u << (i + 8));
+             }
+             reg[m.regField].setU32(msk);
+-            rip += rec.len;
++            localRip += rec.len;
++            break;
++        }
 +        case BK_MOVSS_LD: {
 +            ModRM m = resolveRecipe(rec.mr);
 +            if (m.isReg) {
@@ -314,7 +723,7 @@ index f8d6017f..cb5a4123 100644
 +                xmm[m.regField].lo = (U64)memory->readd(m.effAddr);
 +                xmm[m.regField].hi = 0;
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVSS_ST: {
@@ -325,7 +734,7 @@ index f8d6017f..cb5a4123 100644
 +            } else {
 +                memory->writed(m.effAddr, v);
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVSD_LD: {
@@ -336,7 +745,7 @@ index f8d6017f..cb5a4123 100644
 +                xmm[m.regField].lo = memory->readq(m.effAddr);
 +                xmm[m.regField].hi = 0;
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVSD_ST: {
@@ -344,7 +753,7 @@ index f8d6017f..cb5a4123 100644
 +            U64 v = xmm[m.regField].lo;
 +            if (m.isReg) xmm[m.rmIndex].lo = v;
 +            else memory->writeq(m.effAddr, v);
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_FP_SS: {
@@ -366,7 +775,7 @@ index f8d6017f..cb5a4123 100644
 +            }
 +            U32 rb; std::memcpy(&rb, &res, 4);
 +            xmm[m.regField].lo = (xmm[m.regField].lo & 0xFFFFFFFF00000000ULL) | (U64)rb;
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_FP_SD: {
@@ -388,7 +797,7 @@ index f8d6017f..cb5a4123 100644
 +            }
 +            U64 rb; std::memcpy(&rb, &res, 8);
 +            xmm[m.regField].lo = rb;
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_UCOMISS: {
@@ -403,7 +812,7 @@ index f8d6017f..cb5a4123 100644
 +            else if (a < b) nf |= X64_CF;
 +            else if (a == b) nf |= X64_ZF;
 +            rflags = nf;
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_UCOMISD: {
@@ -418,7 +827,7 @@ index f8d6017f..cb5a4123 100644
 +            else if (a < b) nf |= X64_CF;
 +            else if (a == b) nf |= X64_ZF;
 +            rflags = nf;
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_CVTSS_SD: {
@@ -436,7 +845,7 @@ index f8d6017f..cb5a4123 100644
 +                U32 fb; std::memcpy(&fb, &f, 4);
 +                xmm[m.regField].lo = (xmm[m.regField].lo & 0xFFFFFFFF00000000ULL) | (U64)fb;
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_CVTSI_FP: {
@@ -451,7 +860,7 @@ index f8d6017f..cb5a4123 100644
 +                U64 db; std::memcpy(&db, &d, 8);
 +                xmm[m.regField].lo = db;
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_CVTFP_SI: {
@@ -474,7 +883,7 @@ index f8d6017f..cb5a4123 100644
 +                    ? (S32)0x80000000U : (S32)dv;
 +                reg[m.regField].setU32((U32)iv);
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVD_TO_XMM: {
@@ -482,21 +891,79 @@ index f8d6017f..cb5a4123 100644
 +            U64 v = (size == 8) ? loadRM(m, 8, rexPresent) : (U64)(U32)loadRM(m, 4, rexPresent);
 +            xmm[m.regField].lo = v;
 +            xmm[m.regField].hi = 0;
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVD_FROM_XMM: {
 +            ModRM m = resolveRecipe(rec.mr);
 +            U64 v = (size == 8) ? xmm[m.regField].lo : (xmm[m.regField].lo & 0xFFFFFFFFULL);
 +            storeRM(m, size, v, rexPresent);
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_MOVQ_XMM_LD: {
 +            ModRM m = resolveRecipe(rec.mr);
 +            xmm[m.regField].lo = m.isReg ? xmm[m.rmIndex].lo : memory->readq(m.effAddr);
 +            xmm[m.regField].hi = 0;
-+            rip += rec.len;
++            localRip += rec.len;
++            break;
++        }
++        case BK_FP_PS: {
++            ModRM m = resolveRecipe(rec.mr);
++            float a[4], b[4], res[4];
++            std::memcpy(a, &xmm[m.regField], 16);
++            if (m.isReg) std::memcpy(b, &xmm[m.rmIndex], 16);
++            else { U64 lo = memory->readq(m.effAddr), hi = memory->readq(m.effAddr + 8); std::memcpy(b, &lo, 8); std::memcpy(b + 2, &hi, 8); }
++            switch (rec.sub) {
++                case 0x58: for (int k = 0; k < 4; k++) res[k] = a[k] + b[k]; break;
++                case 0x59: for (int k = 0; k < 4; k++) res[k] = a[k] * b[k]; break;
++                case 0x5C: for (int k = 0; k < 4; k++) res[k] = a[k] - b[k]; break;
++                case 0x5E: for (int k = 0; k < 4; k++) res[k] = a[k] / b[k]; break;
++                case 0x5D: for (int k = 0; k < 4; k++) res[k] = (a[k] < b[k]) ? a[k] : b[k]; break;
++                case 0x5F: for (int k = 0; k < 4; k++) res[k] = (a[k] > b[k]) ? a[k] : b[k]; break;
++                default:   for (int k = 0; k < 4; k++) res[k] = a[k]; break;
++            }
++            std::memcpy(&xmm[m.regField], res, 16);
++            localRip += rec.len;
++            break;
++        }
++        case BK_SHUFPS: {
++            ModRM m = resolveRecipe(rec.mr);
++            U32 a[4], b[4], res[4];
++            std::memcpy(a, &xmm[m.regField], 16);
++            if (m.isReg) std::memcpy(b, &xmm[m.rmIndex], 16);
++            else { U64 lo = memory->readq(m.effAddr), hi = memory->readq(m.effAddr + 8); std::memcpy(b, &lo, 8); std::memcpy(b + 2, &hi, 8); }
++            U8 imm = rec.sub;
++            res[0] = a[imm & 3];
++            res[1] = a[(imm >> 2) & 3];
++            res[2] = b[(imm >> 4) & 3];
++            res[3] = b[(imm >> 6) & 3];
++            std::memcpy(&xmm[m.regField], res, 16);
++            localRip += rec.len;
++            break;
++        }
++        case BK_UNARY: {
++            ModRM m = resolveRecipe(rec.mr);
++            U64 a = loadRM(m, size, rexPresent);
++            if (rec.sub == 2) { // NOT (does not affect flags)
++                storeRM(m, size, ~a, rexPresent);
++            } else { // NEG
++                U64 res = 0ULL - a;
++                flagsSub(rflags, 0, a, res, size);
++                storeRM(m, size, res, rexPresent);
++            }
++            localRip += rec.len;
++            break;
++        }
++        case BK_CDQ: {
++            if (rec.sub == 0x98) { // CDQE (if size==8) / CWDE (if size==4)
++                if (size == 8) reg[X64_RAX].setU64((U64)(S64)(S32)reg[X64_RAX].u32);
++                else reg[X64_RAX].setU32((U32)(S32)(S16)reg[X64_RAX].u16);
++            } else { // CQO (if size==8) / CDQ (if size==4)
++                if (size == 8) reg[X64_RDX].setU64(((S64)reg[X64_RAX].u64 < 0) ? ~0ULL : 0ULL);
++                else reg[X64_RDX].setU32(((S32)reg[X64_RAX].u32 < 0) ? 0xFFFFFFFFU : 0U);
++            }
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_CMOV: {
@@ -508,27 +975,328 @@ index f8d6017f..cb5a4123 100644
 +            } else if (size == 4) {
 +                reg[m.regField].setU32(reg[m.regField].u32); // x86-64: 32-bit CMOV always zero-extends even when false
 +            }
-+            rip += rec.len;
++            localRip += rec.len;
 +            break;
 +        }
 +        case BK_SETCC: {
 +            ModRM m = resolveRecipe(rec.mr);
 +            storeRM(m, 1, evalCC(rec.sub) ? 1 : 0, rexPresent);
-+            rip += rec.len;
-+            break;
-+        }
++            localRip += rec.len;
+             break;
+         }
          case BK_CALL_IND: {
              ModRM m = resolveRecipe(rec.mr);
              U64 target = loadRM(m, 8, rexPresent);
-@@ -8416,7 +8659,7 @@ void CPU64::blockStatsMaybeReport() {
+-            push64(rip + rec.len);
+-            rip = target;
++            push64(localRip + rec.len);
++            localRip = target;
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_JMP_IND: {
+             ModRM m = resolveRecipe(rec.mr);
+-            rip = loadRM(m, 8, rexPresent);
++            localRip = loadRM(m, 8, rexPresent);
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_LEA: {
+             ModRM m = resolveRecipe(rec.mr);
+             if (size == 4) reg[m.regField].setU32((U32)m.effAddr);
+             else reg[m.regField].setU64(m.effAddr);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOV_RM_IMM: {
+             ModRM m = resolveRecipe(rec.mr);
+             storeRM(m, size, rec.imm, rexPresent);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOV_R_IMM: {
+             if (size == 4) reg[rec.sub].setU32((U32)rec.imm);
+             else reg[rec.sub].setU64(rec.imm);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_PUSH: {
+             push64(reg[rec.sub].u64);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_POP: {
+             reg[rec.sub].setU64(pop64());
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_JCC8: {
+-            rip += rec.len;
+-            if (evalCC(rec.sub)) rip += (U64)(S64)rec.jccDelta;
++            localRip += rec.len;
++            if (evalCC(rec.sub)) localRip += (U64)(S64)rec.jccDelta;
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_CALL: {
+-            U64 nextRip = rip + rec.len;
++            U64 nextRip = localRip + rec.len;
+             push64(nextRip);
+-            rip = nextRip + (U64)(S64)rec.jccDelta;
++            localRip = nextRip + (U64)(S64)rec.jccDelta;
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_JMP: {
+-            rip += rec.len + (U64)(S64)rec.jccDelta;
++            localRip += rec.len + (U64)(S64)rec.jccDelta;
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_RET: {
+-            rip = pop64();
++            localRip = pop64();
+             executed++;
+-            return executed;
++            rip = localRip; return executed;
+         }
+         case BK_MOVZX: {
+             ModRM m = resolveRecipe(rec.mr);
+             U64 v = loadRM(m, rec.sub, rexPresent);
+             if (size == 4) reg[m.regField].setU32((U32)v);
+             else reg[m.regField].setU64(v);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOVSX: {
+@@ -8357,7 +8789,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             S64 v = (rec.sub == 1) ? (S64)(S8)raw : (S64)(S16)raw;
+             if (size == 4) reg[m.regField].setU32((U32)v);
+             else reg[m.regField].setU64((U64)v);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         case BK_MOVSXD: {
+@@ -8365,7 +8797,7 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+             U64 raw = loadRM(m, 4, rexPresent);
+             if (size == 8) reg[m.regField].setU64((U64)(S64)(S32)raw);
+             else reg[m.regField].setU32((U32)raw);
+-            rip += rec.len;
++            localRip += rec.len;
+             break;
+         }
+         }
+@@ -8376,10 +8808,10 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+         if (blockRecMayWrite(rec) &&
+             (KMemory64::blockPageGenOf(b.page0) != b.gen0 ||
+              KMemory64::blockPageGenOf(b.page1) != b.gen1)) {
+-            return executed;
++            rip = localRip; return executed;
+         }
+     }
+-    return executed;
++    rip = localRip; return executed;
+ }
+ 
+ // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
+@@ -8389,17 +8821,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+ // (the "what to implement next" list), logged with the totals.
+ 
+ void CPU64::blockStatsMaybeReport() {
+-    if (!bw64BlockStatsLevel()) return;
+     g_bsBuilt += blockStatsBuilt - bsFlushedBuilt; bsFlushedBuilt = blockStatsBuilt;
+     g_bsExec  += blockStatsExec  - bsFlushedExec;  bsFlushedExec  = blockStatsExec;
+     g_bsInsn  += blockStatsInsn  - bsFlushedInsn;  bsFlushedInsn  = blockStatsInsn;
+     U64 total = (g_bsTotal += instructionCount - bsFlushedTotal); bsFlushedTotal = instructionCount;
++    if (!bw64BlockStatsLevel()) return;
+     U64 due = g_bsNextReport.load();
+     if (total < due || !g_bsNextReport.compare_exchange_strong(due, due + 100000000ULL)) return;
+     U64 insn = g_bsInsn.load();
+-    klog_fmt("BLOCKSTATS: built=%llu execs=%llu insnsInBlocks=%llu totalInsns=%llu coverage=%.1f%%",
+-             (unsigned long long)g_bsBuilt.load(), (unsigned long long)g_bsExec.load(),
+-             (unsigned long long)insn, (unsigned long long)total, total ? 100.0 * insn / total : 0.0);
++    fprintf(stderr, "BLOCKSTATS: built=%llu execs=%llu insnsInBlocks=%llu totalInsns=%llu coverage=%.1f%%\n",
++            (unsigned long long)g_bsBuilt.load(), (unsigned long long)g_bsExec.load(),
++            (unsigned long long)insn, (unsigned long long)total, total ? 100.0 * insn / total : 0.0);
+     if (bw64BlockStatsLevel() >= 2) {
+         // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
+         U64 snap[512];
+@@ -8408,7 +8840,7 @@ void CPU64::blockStatsMaybeReport() {
+             int best = -1;
+             for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
+             if (best < 0) break;
+-            klog_fmt("BLOCKSTATS:   end-op %s%02x  x%llu", best >= 256 ? "0f " : "", best & 0xFF, (unsigned long long)snap[best]);
++            fprintf(stderr, "BLOCKSTATS:   end-op %s%02x  x%llu\n", best >= 256 ? "0f " : "", best & 0xFF, (unsigned long long)snap[best]);
+             snap[best] = 0;
+         }
+     }
+@@ -8416,33 +8848,135 @@ void CPU64::blockStatsMaybeReport() {
  
  U32 CPU64::tryBlockStep(U64 maxInsn) {
      U64 r = rip;
 -    U32 neg = (U32)((r ^ (r >> 10)) & 1023);
-+    U32 neg = (U32)((r ^ (r >> 10)) & 4095);
-     if (blockNegCache[neg] == r) return 0;
-     if (!blockTable) {
-         blockTable = std::make_unique<BBlock[]>(BBLOCK_SLOTS);
+-    if (blockNegCache[neg] == r) return 0;
+-    if (!blockTable) {
+-        blockTable = std::make_unique<BBlock[]>(BBLOCK_SLOTS);
+-        blockArena = std::make_unique<BRec[]>(BBLOCK_ARENA_RECS);
++    U32 curWriteGen = g_k64AnyBlockWriteGen.load(std::memory_order_relaxed);
++    BBlock* prev = lastExecBlock;
++    BBlock* bp = nullptr;
++    if (prev && prev->epoch == blockEpoch) {
++        if (prev->nextRip0 == r && prev->next0 && prev->next0->startRip == r && prev->next0->epoch == blockEpoch) {
++            bp = prev->next0;
++        } else if (prev->nextRip1 == r && prev->next1 && prev->next1->startRip == r && prev->next1->epoch == blockEpoch) {
++            bp = prev->next1;
++        }
+     }
+-    BBlock& b = blockTable[(U32)((r ^ (r >> 9)) & (BBLOCK_SLOTS - 1))];
+-    if (b.startRip == r && b.epoch == blockEpoch) {
+-        if (KMemory64::blockPageGenOf(b.page0) == b.gen0 &&
+-            KMemory64::blockPageGenOf(b.page1) == b.gen1) {
+-            U32 n = execBlock(b, maxInsn);
+-            blockStatsExec++;
+-            blockStatsInsn += n;
+-            return n;
+-        }
+-        b.startRip = 0; // stale — rebuild below
++    if (!bp) {
++        U32 neg = (U32)((r ^ (r >> 10)) & 4095);
++        if (blockNegCache[neg] == r) { lastExecBlock = nullptr; return 0; }
++        if (!blockTable) {
++            blockTable = std::make_unique<BBlock[]>(BBLOCK_SLOTS);
++            blockArena = std::make_unique<BRec[]>(BBLOCK_ARENA_RECS);
++        }
++        // 2-way set-associative lookup to eliminate ping-pong conflict misses
++        U32 base = (U32)(((r ^ (r >> 9)) & ((BBLOCK_SLOTS >> 1) - 1)) << 1);
++        BBlock& b0 = blockTable[base];
++        BBlock& b1 = blockTable[base + 1];
++        if (b0.startRip == r && b0.epoch == blockEpoch) {
++            bp = &b0;
++        } else if (b1.startRip == r && b1.epoch == blockEpoch) {
++            bp = &b1;
++        } else {
++            BBlock& victim = (b0.epoch != blockEpoch || b0.startRip == 0) ? b0
++                           : (b1.epoch != blockEpoch || b1.startRip == 0) ? b1
++                           : ((++blockEvictToggle & 1) ? b0 : b1);
++            if (!buildBlock(r, victim)) {
++                blockNegCache[neg] = r;
++                lastExecBlock = nullptr;
++                return 0;
++            }
++            bp = &victim;
++        }
++        if (prev && prev->epoch == blockEpoch && prev != bp) {
++            if (!prev->next0) { prev->nextRip0 = r; prev->next0 = bp; }
++            else if (!prev->next1 && prev->nextRip0 != r) { prev->nextRip1 = r; prev->next1 = bp; }
++        }
+     }
+-    if (!buildBlock(r, b)) {
+-        blockNegCache[neg] = r;
+-        return 0;
++    if (bp->lastValidatedWriteGen != curWriteGen) {
++        if (KMemory64::blockPageGenOf(bp->page0) == bp->gen0 &&
++            KMemory64::blockPageGenOf(bp->page1) == bp->gen1) {
++            bp->lastValidatedWriteGen = curWriteGen;
++        } else {
++            bp->startRip = 0;
++            if (!buildBlock(r, *bp)) {
++                lastExecBlock = nullptr;
++                return 0;
++            }
++        }
+     }
+-    U32 n = execBlock(b, maxInsn);
++    lastExecBlock = bp;
++    U32 n = execBlock(*bp, maxInsn);
+     blockStatsExec++;
+     blockStatsInsn += n;
+     return n;
+ }
+ 
++U64 CPU64::runBlockChain(U64 budget) {
++    if (!blockTable) {
++        blockTable = std::make_unique<BBlock[]>(BBLOCK_SLOTS);
++        blockArena = std::make_unique<BRec[]>(BBLOCK_ARENA_RECS);
++    }
++    U64 totalRan = 0;
++    U32 curWriteGen = g_k64AnyBlockWriteGen.load(std::memory_order_relaxed);
++    BBlock* prev = lastExecBlock;
++    BBlock* table = blockTable.get();
++    constexpr U32 bucketMask = (BBLOCK_SLOTS >> 1) - 1;
++
++    while (!yield && totalRan < budget) {
++        U64 r = rip;
++        BBlock* bp = nullptr;
++        if (prev && prev->epoch == blockEpoch) {
++            if (prev->nextRip0 == r && prev->next0 && prev->next0->startRip == r && prev->next0->epoch == blockEpoch) {
++                bp = prev->next0;
++            } else if (prev->nextRip1 == r && prev->next1 && prev->next1->startRip == r && prev->next1->epoch == blockEpoch) {
++                bp = prev->next1;
++            }
++        }
++        if (!bp) {
++            U32 neg = (U32)((r ^ (r >> 10)) & 4095);
++            if (blockNegCache[neg] == r) { prev = nullptr; break; }
++            U32 base = (U32)(((r ^ (r >> 9)) & bucketMask) << 1);
++            BBlock& b0 = table[base];
++            BBlock& b1 = table[base + 1];
++            if (b0.startRip == r && b0.epoch == blockEpoch) {
++                bp = &b0;
++            } else if (b1.startRip == r && b1.epoch == blockEpoch) {
++                bp = &b1;
++            } else {
++                BBlock& victim = (b0.epoch != blockEpoch || b0.startRip == 0) ? b0
++                               : (b1.epoch != blockEpoch || b1.startRip == 0) ? b1
++                               : ((++blockEvictToggle & 1) ? b0 : b1);
++                if (!buildBlock(r, victim)) {
++                    blockNegCache[neg] = r;
++                    prev = nullptr;
++                    break;
++                }
++                bp = &victim;
++            }
++            if (prev && prev->epoch == blockEpoch && prev != bp) {
++                if (!prev->next0) { prev->nextRip0 = r; prev->next0 = bp; }
++                else if (!prev->next1 && prev->nextRip0 != r) { prev->nextRip1 = r; prev->next1 = bp; }
++            }
++        }
++        if (bp->lastValidatedWriteGen != curWriteGen) {
++            if (KMemory64::blockPageGenOf(bp->page0) == bp->gen0 &&
++                KMemory64::blockPageGenOf(bp->page1) == bp->gen1) {
++                bp->lastValidatedWriteGen = curWriteGen;
++            } else {
++                bp->startRip = 0;
++                if (!buildBlock(r, *bp)) {
++                    prev = nullptr;
++                    break;
++                }
++            }
++        }
++        U32 n = execBlock(*bp);
++        totalRan += n;
++        blockStatsExec++;
++        blockStatsInsn += n;
++        prev = bp;
++    }
++    lastExecBlock = prev;
++    return totalRan;
++}
++
+ // ---- --x64-blockfuzz ------------------------------------------------------
+ // Random sequences built ONLY from instruction forms the block builder
+ // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/kernel/devs/devdsp.cpp b/source/kernel/devs/devdsp.cpp
 index 4ee2bc32..99658627 100644
 --- a/source/kernel/devs/devdsp.cpp
@@ -554,10 +1322,10 @@ index 4ee2bc32..99658627 100644
      }
      case 0x5016: // SNDCTL_DSP_SETDUPLEX
 diff --git a/source/kernel/kmemory64.cpp b/source/kernel/kmemory64.cpp
-index b4f0ffa1..1eaec805 100644
+index b4f0ffa1..76602aed 100644
 --- a/source/kernel/kmemory64.cpp
 +++ b/source/kernel/kmemory64.cpp
-@@ -95,28 +95,27 @@ std::shared_ptr<SharedFilePage> getSharedFilePage(const std::string& path, U64 o
+@@ -95,35 +95,26 @@ std::shared_ptr<SharedFilePage> getSharedFilePage(const std::string& path, U64 o
  bool bw64PageHoldsBlocks(U64 pageNum); // defined below, with the block tables
  #endif
  
@@ -580,23 +1348,19 @@ index b4f0ffa1..1eaec805 100644
      }
      return nullptr;
  }
- inline void k64DTlbInsert(const void* mem, U64 pageNum, U8* data) {
-+    U8 writable = 1;
- #ifdef BOXEDWINE_BLOCK_CACHE_INFRA
+-inline void k64DTlbInsert(const void* mem, U64 pageNum, U8* data) {
+-#ifdef BOXEDWINE_BLOCK_CACHE_INFRA
 -    // Block-cache invalidation contract: a page registered as holding decoded
 -    // blocks is barred from the data TLB. All its accesses then take the slow
 -    // (locked) paths, and only the WRITE slow paths bump its generation — so
 -    // the scorching read/write fast paths carry zero extra cost.
-+    // Block-cache invalidation contract: reads on block-bearing pages CAN hit
-+    // the data TLB (fast .rdata / RIP-relative constant reads), while writes
-+    // must miss so noteGuestWrite bumps the page generation.
-     if (bw64PageHoldsBlocks(pageNum)) {
+-    if (bw64PageHoldsBlocks(pageNum)) {
 -        return;
-+        writable = 0;
-     }
- #endif
+-    }
+-#endif
++inline void k64DTlbInsert(const void* mem, U64 pageNum, U8* data, U8 writable = 1) {
      K64DTlbEntry& e = g_k64DTlb[pageNum & (K64_DTLB_SIZE - 1)];
-@@ -124,6 +123,7 @@ inline void k64DTlbInsert(const void* mem, U64 pageNum, U8* data) {
+     e.mem = mem;
      e.page = pageNum;
      e.data = data;
      e.gen = g_k64DTlbGen.load(std::memory_order_acquire);
@@ -604,16 +1368,51 @@ index b4f0ffa1..1eaec805 100644
  }
  inline void k64DTlbInvalidateAll() {
      g_k64DTlbGen.fetch_add(1, std::memory_order_release);
-@@ -134,7 +134,7 @@ inline void k64DTlbInvalidateAll() {
- // Block-cache invalidation tables (see kmemory64.h). File-scope globals:
- // zero impact on KMemory64's object layout, shared across address spaces.
+@@ -131,52 +122,52 @@ inline void k64DTlbInvalidateAll() {
+ } // namespace
+ 
+ #ifdef BOXEDWINE_BLOCK_CACHE_INFRA
+-// Block-cache invalidation tables (see kmemory64.h). File-scope globals:
+-// zero impact on KMemory64's object layout, shared across address spaces.
  static std::atomic<U32> g_blockPagesRegistered{0};
 -static std::atomic<U32> g_blockPageGen[4096];
+-static std::atomic<U32> g_blockPageMark[128];
 +std::atomic<U32> g_k64BlockPageGen[4096];
- static std::atomic<U32> g_blockPageMark[128];
++std::atomic<U32> g_k64AnyBlockWriteGen{0};
  
  bool bw64PageHoldsBlocks(U64 pageNum) {
-@@ -157,14 +157,10 @@ void KMemory64::blockPageRegister(U64 pageNum) {
+-    if (g_blockPagesRegistered.load(std::memory_order_relaxed) == 0) {
+-        return false;
+-    }
+-    U32 slot = KMemory64::blockSlot(pageNum);
+-    return (g_blockPageMark[slot >> 5].load(std::memory_order_relaxed) & (1u << (slot & 31))) != 0;
++    (void)pageNum;
++    return false;
+ }
+ 
+ void KMemory64::blockPageRegister(U64 pageNum) {
+-    U32 slot = blockSlot(pageNum);
+-    U32 word = slot >> 5, bit = 1u << (slot & 31);
+-    if (!(g_blockPageMark[word].load(std::memory_order_relaxed) & bit)) {
+-        g_blockPageMark[word].fetch_or(bit, std::memory_order_release);
++    (void)pageNum;
++}
++
++void KMemory64::registerBlockPage(U64 pageNum) {
++    bool newlyMarked = false;
++    {
++        BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(pagesMutex);
++        auto it = pages.find(pageNum);
++        if (it != pages.end() && !it->second->hasBlocks) {
++            it->second->hasBlocks = true;
++            newlyMarked = true;
++        }
++    }
++    if (newlyMarked) {
+         g_blockPagesRegistered.fetch_add(1, std::memory_order_release);
+-        // Evict every thread's cached entry for (any page aliasing) this slot,
+-        // so writes that were fast-pathing through the TLB start missing.
+         k64DTlbInvalidateAll();
      }
  }
  
@@ -621,15 +1420,33 @@ index b4f0ffa1..1eaec805 100644
 -    return g_blockPageGen[blockSlot(pageNum)].load(std::memory_order_acquire);
 -}
 -
- static inline void bw64NoteWriteSlow(U64 pageNum) {
+-static inline void bw64NoteWriteSlow(U64 pageNum) {
++static inline void bw64BumpPageGen(U64 pageNum) {
      U32 slot = KMemory64::blockSlot(pageNum);
-     if (g_blockPageMark[slot >> 5].load(std::memory_order_relaxed) & (1u << (slot & 31))) {
+-    if (g_blockPageMark[slot >> 5].load(std::memory_order_relaxed) & (1u << (slot & 31))) {
 -        g_blockPageGen[slot].fetch_add(1, std::memory_order_release);
-+        g_k64BlockPageGen[slot].fetch_add(1, std::memory_order_release);
-     }
+-    }
++    g_k64BlockPageGen[slot].fetch_add(1, std::memory_order_release);
++    g_k64AnyBlockWriteGen.fetch_add(1, std::memory_order_release);
  }
  
-@@ -604,7 +600,7 @@ void KMemory64::memcpyToGuest(U64 dstGuest, const void* src, U64 len) {
+ void KMemory64::noteGuestWrite(U64 pageNum) {
+     if (g_blockPagesRegistered.load(std::memory_order_relaxed) == 0) return;
+-    bw64NoteWriteSlow(pageNum);
++    K64Page* p = getPage(pageNum);
++    if (p && p->hasBlocks) bw64BumpPageGen(pageNum);
+ }
+ 
+ void KMemory64::noteGuestWriteRange(U64 addr, U64 len) {
+     if (g_blockPagesRegistered.load(std::memory_order_relaxed) == 0 || len == 0) return;
+     for (U64 pn = addr >> K64_PAGE_SHIFT, last = (addr + len - 1) >> K64_PAGE_SHIFT; pn <= last; pn++) {
+-        bw64NoteWriteSlow(pn);
++        K64Page* p = getPage(pn);
++        if (p && p->hasBlocks) bw64BumpPageGen(pn);
+     }
+ }
+ #endif // BOXEDWINE_BLOCK_CACHE_INFRA
+@@ -604,7 +595,7 @@ void KMemory64::memcpyToGuest(U64 dstGuest, const void* src, U64 len) {
      if (len && offsetInPage + len <= K64_PAGE_SIZE &&
          g_strayInit && !g_strayOn && g_memRingInit && !g_memRingOn &&
          g_watchInit && !g_watchAddr) {
@@ -638,7 +1455,26 @@ index b4f0ffa1..1eaec805 100644
              ::memcpy(hit + offsetInPage, src, (size_t)len);
              return;
          }
-@@ -687,9 +683,8 @@ void KMemory64::memsetGuest(U64 dstGuest, U8 value, U64 len) {
+@@ -632,7 +623,8 @@ void KMemory64::memcpyToGuest(U64 dstGuest, const void* src, U64 len) {
+         U64 chunk = K64_PAGE_SIZE - offsetInPage;
+         if (chunk > len) chunk = len;
+         U8* data = commitPageLocked(pageNum, K64_PAGE_MAPPED | K64_PAGE_READ | K64_PAGE_WRITE);
+-        k64DTlbInsert(this, pageNum, data);
++        K64Page* wp = getPage(pageNum);
++        k64DTlbInsert(this, pageNum, data, (wp && wp->hasBlocks) ? 0 : 1);
+         ::memcpy(data + offsetInPage, s, (size_t)chunk); // commit-on-write (MT-safe)
+         dstGuest += chunk;
+         s += chunk;
+@@ -659,7 +651,7 @@ void KMemory64::memcpyFromGuest(void* dst, U64 srcGuest, U64 len) {
+         if (chunk > len) chunk = len;
+         K64Page* page = getPage(pageNum);
+         if (page && page->committed()) {
+-            k64DTlbInsert(this, pageNum, page->data);
++            k64DTlbInsert(this, pageNum, page->data, page->hasBlocks ? 0 : 1);
+             ::memcpy(d, page->data + offsetInPage, (size_t)chunk);
+         } else {
+             // Absent slot OR reserved-but-uncommitted page → reads as zero.
+@@ -687,42 +679,36 @@ void KMemory64::memsetGuest(U64 dstGuest, U8 value, U64 len) {
      }
  }
  
@@ -648,8 +1484,10 @@ index b4f0ffa1..1eaec805 100644
 -    if (U8* hit = k64DTlbLookup(this, pageNum)) return hit[addr & K64_PAGE_MASK];
      K64Page* p = getPage(pageNum);
      if (p && p->committed()) {
-         k64DTlbInsert(this, pageNum, p->data);
-@@ -698,26 +693,20 @@ U8 KMemory64::readb(U64 addr) {
+-        k64DTlbInsert(this, pageNum, p->data);
++        k64DTlbInsert(this, pageNum, p->data, p->hasBlocks ? 0 : 1);
+         return p->data[addr & K64_PAGE_MASK];
+     }
      return 0;
  }
  
@@ -680,7 +1518,14 @@ index b4f0ffa1..1eaec805 100644
      strayWriteCheck(addr, 1);
      recordMemWrite(addr, 1, value);
      noteGuestWrite(pageNum); // slow path only — fast path is barred for block pages
-@@ -755,8 +744,8 @@ U8* KMemory64::getRamPtr(U64 addr, U32 len) {
+     U8* data = commitPageLocked(pageNum, K64_PAGE_MAPPED | K64_PAGE_READ | K64_PAGE_WRITE);
+-    k64DTlbInsert(this, pageNum, data);
++    K64Page* wp = getPage(pageNum);
++    k64DTlbInsert(this, pageNum, data, (wp && wp->hasBlocks) ? 0 : 1);
+     data[addr & K64_PAGE_MASK] = value; // commit-on-write (MT-safe)
+ }
+ 
+@@ -755,8 +741,8 @@ U8* KMemory64::getRamPtr(U64 addr, U32 len) {
      return data + offsetInPage;
  }
  
@@ -732,10 +1577,39 @@ index 6b17e257..0c60571e 100644
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
 diff --git a/source/opengl/gl64bridge.cpp b/source/opengl/gl64bridge.cpp
-index d57d4fd3..9be3f7fa 100644
+index d57d4fd3..7263cec4 100644
 --- a/source/opengl/gl64bridge.cpp
 +++ b/source/opengl/gl64bridge.cpp
-@@ -155,23 +155,54 @@ SDL_GLContext g_glContext    = nullptr;
+@@ -138,14 +138,23 @@ GLuint        g_emDepthRb  = 0;
+ // The guest's framebuffer bindings (M29). Guest FBO ids are host ids passed
+ // through; the guest's DEFAULT framebuffer (0) is our offscreen g_emFbo.
+ GLuint        g_guestDrawFbo = 0, g_guestReadFbo = 0;
++GLuint        g_cachedDrawFbo = 0xFFFFFFFFu, g_cachedReadFbo = 0xFFFFFFFFu;
++bool          g_glScissorOn = false;
+ inline GLuint hostFbo(GLuint guest) { return guest ? guest : g_emFbo; }
+-// Re-establish the guest's FBO bindings on the GL thread. Draws/clears call
+-// this first because the present path (readbackAndPresent) and glemu move the
+-// binding underneath the guest.
++inline void invalidateFboCache() { g_cachedDrawFbo = 0xFFFFFFFFu; g_cachedReadFbo = 0xFFFFFFFFu; }
++// Re-establish the guest's FBO bindings on the GL thread, skipping redundant
++// WebGL2 JS-bridge calls when already bound.
+ inline void bindGuestFbos() {
+     GLuint d = hostFbo(g_guestDrawFbo), r = hostFbo(g_guestReadFbo);
+-    if (d == r) glBindFramebuffer(GL_FRAMEBUFFER, d);
+-    else { glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d); glBindFramebuffer(GL_READ_FRAMEBUFFER, r); }
++    if (d == g_cachedDrawFbo && r == g_cachedReadFbo) return;
++    if (d == r) {
++        glBindFramebuffer(GL_FRAMEBUFFER, d);
++    } else {
++        if (d != g_cachedDrawFbo) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, d);
++        if (r != g_cachedReadFbo) glBindFramebuffer(GL_READ_FRAMEBUFFER, r);
++    }
++    g_cachedDrawFbo = d;
++    g_cachedReadFbo = r;
+ }
+ void*         g_glContext = nullptr;      // sentinel only; real ctx is g_emCtx
+ #else
+@@ -155,23 +164,119 @@ SDL_GLContext g_glContext    = nullptr;
  bool          g_glInitFailed = false;
  
  #ifdef __EMSCRIPTEN__
@@ -754,23 +1628,87 @@ index d57d4fd3..9be3f7fa 100644
 +static std::vector<std::function<void()>> g_glBatch;
 +static size_t g_glBatchBytes = 0;
 +
++static EMSCRIPTEN_WEBGL_CONTEXT_HANDLE g_boundEmCtx = 0;
++inline void ensureEmCtxCurrent() {
++    if (g_emCtx && g_boundEmCtx != g_emCtx) {
++        emscripten_webgl_make_context_current(g_emCtx);
++        g_boundEmCtx = g_emCtx;
++    }
++}
++
 +static void flushGlBatch() {
 +    if (g_glBatch.empty()) return;
 +    std::vector<std::function<void()>> batch;
 +    batch.swap(g_glBatch);
 +    g_glBatchBytes = 0;
      xwireRunOnMainThread([&]{
-         if (g_emCtx) emscripten_webgl_make_context_current(g_emCtx);
+-        if (g_emCtx) emscripten_webgl_make_context_current(g_emCtx);
 -        fn();
++        ensureEmCtxCurrent();
 +        for (auto& op : batch) op();
++    });
++}
++
++static std::atomic<unsigned> g_diagSyncHops{0};
++static std::atomic<unsigned> g_diagDraws{0};
++static std::atomic<unsigned> g_diagBatchOps{0};
++static double g_diagSyncMs = 0.0;
++static double g_diagGlExecMs = 0.0;
++
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_perf_stat(int which) {
++    switch (which) {
++        case 0: { double v = g_diagGlExecMs; g_diagGlExecMs = 0.0; return v; }
++        case 1: { double v = g_diagSyncMs;   g_diagSyncMs   = 0.0; return v; }
++        case 2: return (double)g_diagSyncHops.exchange(0, std::memory_order_relaxed);
++        case 3: return (double)g_diagDraws.exchange(0, std::memory_order_relaxed);
++        case 4: return (double)g_diagBatchOps.exchange(0, std::memory_order_relaxed);
++        default: return 0.0;
++    }
++}
++
++static std::mutex g_swapMutex;
++static std::condition_variable g_swapCv;
++static int g_swapsInFlight = 0;
++
++template <typename Fn>
++inline void glPostSwap(Fn&& fn) {
++    // Pipeline up to 1 frame in-flight so the guest CPU thread can compute
++    // frame N+1 while the GL thread draws & blits frame N.
++    {
++        std::unique_lock<std::mutex> lk(g_swapMutex);
++        if (g_swapsInFlight >= 2) {
++            double t0 = emscripten_get_now();
++            g_diagSyncHops.fetch_add(1, std::memory_order_relaxed);
++            g_swapCv.wait(lk, []{ return g_swapsInFlight < 2; });
++            g_diagSyncMs += (emscripten_get_now() - t0);
++        }
++        g_swapsInFlight++;
++    }
++    auto batch = std::make_shared<std::vector<std::function<void()>>>();
++    batch->swap(g_glBatch);
++    g_glBatchBytes = 0;
++    auto fnCopy = std::forward<Fn>(fn);
++    xwirePostToMainThread([batch, fnCopy = std::move(fnCopy)]() mutable {
++        double tg0 = emscripten_get_now();
++        ensureEmCtxCurrent();
++        for (auto& op : *batch) op();
++        g_diagGlExecMs += (emscripten_get_now() - tg0);
++        fnCopy();
++        {
++            std::lock_guard<std::mutex> lk(g_swapMutex);
++            g_swapsInFlight--;
++        }
++        g_swapCv.notify_one();
      });
  }
 +
 +template <typename Fn>
 +inline void glOnMain(Fn&& fn) {
++    double t0 = emscripten_get_now();
++    g_diagSyncHops.fetch_add(1, std::memory_order_relaxed);
 +    if (g_glBatch.empty()) {
 +        xwireRunOnMainThread([&]{
-+            if (g_emCtx) emscripten_webgl_make_context_current(g_emCtx);
++            ensureEmCtxCurrent();
 +            fn();
 +        });
 +    } else {
@@ -778,15 +1716,17 @@ index d57d4fd3..9be3f7fa 100644
 +        batch.swap(g_glBatch);
 +        g_glBatchBytes = 0;
 +        xwireRunOnMainThread([&]{
-+            if (g_emCtx) emscripten_webgl_make_context_current(g_emCtx);
++            ensureEmCtxCurrent();
 +            for (auto& op : batch) op();
 +            fn();
 +        });
 +    }
++    g_diagSyncMs += (emscripten_get_now() - t0);
 +}
 +
 +template <typename Fn>
 +inline void glOnMainAsync(Fn&& fn, size_t payloadBytes = 0) {
++    g_diagBatchOps.fetch_add(1, std::memory_order_relaxed);
 +    g_glBatch.emplace_back(std::forward<Fn>(fn));
 +    g_glBatchBytes += payloadBytes;
 +    if (g_glBatch.size() >= 2048 || g_glBatchBytes >= 16 * 1024 * 1024) {
@@ -800,7 +1740,7 @@ index d57d4fd3..9be3f7fa 100644
  // Record an immediate-mode call (color/normal/vertex) into g_immOps when inside
  // a glBegin..glEnd block so it can be replayed in one hop at glEnd; otherwise
  // (a stray color/normal outside glBegin/glEnd) fall back to a direct hop. fn is
-@@ -186,7 +217,10 @@ inline void glOnMain(Fn&& fn) {
+@@ -186,7 +291,10 @@ inline void glOnMain(Fn&& fn) {
  // handled in ensureContext); run inline.
  template <typename Fn>
  inline void glOnMain(Fn&& fn) { fn(); }
@@ -811,7 +1751,7 @@ index d57d4fd3..9be3f7fa 100644
  #define RECORD_IMM(fn, a0, a1, a2, a3, stmt) do { stmt; } while (0)
  #endif
  
-@@ -356,6 +390,7 @@ bool ensureContext() {
+@@ -356,6 +464,7 @@ bool ensureContext() {
          // glBegin/glEnd works on this thread. renderViaOffscreenBackBuffer lets a
          // single frame be composited across event callbacks and presented via an
          // explicit swap (we glReadPixels our FBO and hand off to the X11 sink).
@@ -819,7 +1759,7 @@ index d57d4fd3..9be3f7fa 100644
          attr.renderViaOffscreenBackBuffer = true;
          // A canvas can hold only ONE context. The page's "#canvas" is already
          // owned by SDL's emscripten renderer (SDL_CreateRenderer makes a WebGL
-@@ -574,20 +609,51 @@ bool ensureContext() {
+@@ -574,20 +683,51 @@ bool ensureContext() {
  #endif // __EMSCRIPTEN__
  }
  
@@ -878,7 +1818,7 @@ index d57d4fd3..9be3f7fa 100644
      }
  #endif
  }
-@@ -602,6 +668,73 @@ void readbackAndPresent() {
+@@ -602,6 +742,85 @@ void readbackAndPresent() {
      }
      int w = g_drawW, h = g_drawH;
      if (w <= 0 || h <= 0) return;
@@ -924,12 +1864,14 @@ index d57d4fd3..9be3f7fa 100644
 +            });
 +            g_xwirePresentSink->onWindowMapped(g_currentDrawable, g_guestW, g_guestH);
 +        }
-+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
++        bool scissor = g_glScissorOn;
 +        if (scissor) glDisable(GL_SCISSOR_TEST);
 +        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_emFbo);
 +        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
 +        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 +        glBindFramebuffer(GL_FRAMEBUFFER, g_emFbo);
++        g_cachedDrawFbo = g_emFbo;
++        g_cachedReadFbo = g_emFbo;
 +        if (scissor) glEnable(GL_SCISSOR_TEST);
 +        emscripten_webgl_commit_frame();
 +        g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -939,8 +1881,18 @@ index d57d4fd3..9be3f7fa 100644
 +            readback += end - start;
 +            if (end - last >= 5000.0) {
 +                const double span = end - last;
-+                klog_fmt("BW64 GL rate: %.2f fps, %u frames in %.0f ms, %.2f ms/frame blit (direct)",
-+                         frames * 1000.0 / span, frames, span, readback / frames);
++                unsigned sh = g_diagSyncHops.exchange(0, std::memory_order_relaxed);
++                unsigned dr = g_diagDraws.exchange(0, std::memory_order_relaxed);
++                unsigned bo = g_diagBatchOps.exchange(0, std::memory_order_relaxed);
++                double sm = g_diagSyncMs; g_diagSyncMs = 0.0;
++                double ge = g_diagGlExecMs; g_diagGlExecMs = 0.0;
++                double frameMs = span / frames;
++                double syncPerFrame = sm / frames;
++                double glExecPerFrame = (ge + readback) / frames;
++                fprintf(stderr, "BW64 GL rate: %.2f fps (%.1f ms/f: glExec=%.1f ms, glWait=%.1f ms [%.1f hops/f, %.0f ops/f, %.0f draws/f], cpu=%.1f ms)\n",
++                        frames * 1000.0 / span, frameMs, glExecPerFrame, syncPerFrame,
++                        (double)sh / frames, (double)bo / frames, (double)dr / frames,
++                        frameMs - syncPerFrame);
 +                last = end;
 +                frames = 0;
 +                readback = 0;
@@ -952,7 +1904,7 @@ index d57d4fd3..9be3f7fa 100644
      size_t pixels = (size_t)w * h;
      g_rgba.resize(pixels * 4);
      g_bgrx.resize(pixels * 4);
-@@ -615,18 +748,30 @@ void readbackAndPresent() {
+@@ -615,18 +834,30 @@ void readbackAndPresent() {
      // glReadPixels is bottom-up RGBA; the sink wants top-down BGRX (X11 ZPixmap
      // on a 0x00RRGGBB TrueColor visual == byte order B,G,R,X little-endian).
      for (int y = 0; y < h; y++) {
@@ -989,32 +1941,101 @@ index d57d4fd3..9be3f7fa 100644
  }
  
  // --- argument decoders ------------------------------------------------------
-@@ -935,17 +1080,17 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -826,10 +1057,10 @@ void genObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
+ void deleteObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
+     GLsizei n = (GLsizei)args.a[0];
+     if (n <= 0 || n > 65536) return;
+-    std::vector<GLuint> ids((size_t)n, 0);
+-    cpu->memory->memcpyFromGuest(ids.data(), args.a[1], (U64)n * 4);
+-    const GLuint* p = ids.data();
+-    glOnMain([&]{
++    auto ids = std::make_shared<std::vector<GLuint>>((size_t)n, 0);
++    cpu->memory->memcpyFromGuest(ids->data(), args.a[1], (U64)n * 4);
++    glOnMainAsync([ids, n, kind]{
++        const GLuint* p = ids->data();
+         switch (kind) {
+             case GenKind::Buffer:      glDeleteBuffers(n, p); break;
+             case GenKind::Texture:     glDeleteTextures(n, p); break;
+@@ -903,6 +1134,7 @@ struct ClientVao { ClientAttrib a[16]; GLuint elemBuf = 0; };
+ static std::unordered_map<GLuint, ClientVao> g_clientVaos;
+ static GLuint g_curVao = 0, g_arrayBuf = 0;
+ static GLuint g_scratchVbo[16], g_scratchIbo;
++static size_t g_scratchVboCap[16] = {}, g_scratchIboCap = 0;
+ 
+ static ClientVao& curClientVao() { return g_clientVaos[g_curVao]; }
+ 
+@@ -927,6 +1159,13 @@ static bool hasClientAttribs() {
+ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+     if (!vertexEnd) return;
+     ClientVao& v = curClientVao();
++    // Coalesce interleaved vertex attributes (e.g. Cocos2d-x ccV3F_C4B_T2F)
++    // that share the same stride and lie within one vertex of each other into
++    // a single scratch VBO upload (3x fewer memcpy + WebGL buffer uploads).
++    struct UploadedSpan { U64 basePtr; U32 stride; U64 bytes; GLuint vboIdx; };
++    UploadedSpan spans[16];
++    int nSpans = 0;
++    GLuint restore = g_arrayBuf;
+     for (GLuint i = 0; i < 16; i++) {
+         const ClientAttrib& c = v.a[i];
+         if (!c.enabled || !c.ptr) continue;
+@@ -935,17 +1174,48 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
          U32 stride = c.stride ? (U32)c.stride : elem;
          U64 bytes = (vertexEnd - 1) * stride + elem;
          if (bytes > (64u << 20)) continue;        // corrupt range guard
 -        std::vector<U8> data((size_t)bytes);
 -        cpu->memory->memcpyFromGuest(data.data(), c.ptr, bytes);
 -        const void* dp = data.data();
-+        auto data = std::make_shared<std::vector<U8>>((size_t)bytes);
-+        cpu->memory->memcpyFromGuest(data->data(), c.ptr, bytes);
-         GLuint restore = g_arrayBuf;
+-        GLuint restore = g_arrayBuf;
 -        GL_MT({
++
++        // Check if this attrib falls inside an already-uploaded interleaved span
++        int hitSpan = -1;
++        if (c.stride > 0) {
++            for (int s = 0; s < nSpans; s++) {
++                if (spans[s].stride == stride && c.ptr >= spans[s].basePtr &&
++                    (c.ptr - spans[s].basePtr) + bytes <= spans[s].bytes) {
++                    hitSpan = s;
++                    break;
++                }
++            }
++        }
 +        GLint csize = c.size; GLenum ctype = c.type; GLboolean cnorm = c.norm; GLsizei cstride = c.stride;
-+        glOnMainAsync([i, bytes, data, restore, csize, ctype, cnorm, cstride]{
++        if (hitSpan >= 0) {
++            GLuint vboIdx = spans[hitSpan].vboIdx;
++            uintptr_t off = (uintptr_t)(c.ptr - spans[hitSpan].basePtr);
++            glOnMainAsync([i, vboIdx, off, restore, csize, ctype, cnorm, cstride]{
++                glBindBuffer(GL_ARRAY_BUFFER, g_scratchVbo[vboIdx]);
++                glVertexAttribPointer(i, csize, ctype, cnorm, cstride, (const void*)off);
++                glBindBuffer(GL_ARRAY_BUFFER, restore);
++            });
++            continue;
++        }
++        // Extend upload to full `vertexEnd * stride` when interleaved so sibling
++        // attributes at higher offsets within the same vertex hit this span.
++        U64 uploadBytes = (c.stride > 0) ? (vertexEnd * stride) : bytes;
++        if (uploadBytes > (64u << 20)) uploadBytes = bytes;
++        auto data = std::make_shared<std::vector<U8>>((size_t)uploadBytes);
++        cpu->memory->memcpyFromGuest(data->data(), c.ptr, uploadBytes);
++        spans[nSpans++] = { c.ptr, stride, uploadBytes, i };
++        glOnMainAsync([i, uploadBytes, data, restore, csize, ctype, cnorm, cstride]{
              if (!g_scratchVbo[i]) glGenBuffers(1, &g_scratchVbo[i]);
              glBindBuffer(GL_ARRAY_BUFFER, g_scratchVbo[i]);
 -            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, dp, GL_STREAM_DRAW);
 -            glVertexAttribPointer(i, c.size, c.type, c.norm, c.stride, nullptr);
-+            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data->data(), GL_STREAM_DRAW);
++            if (uploadBytes > g_scratchVboCap[i]) {
++                size_t cap = std::max<size_t>((size_t)uploadBytes, g_scratchVboCap[i] * 2);
++                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap, nullptr, GL_DYNAMIC_DRAW);
++                g_scratchVboCap[i] = cap;
++            }
++            glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)uploadBytes, data->data());
 +            glVertexAttribPointer(i, csize, ctype, cnorm, cstride, nullptr);
              glBindBuffer(GL_ARRAY_BUFFER, restore);
 -        });
-+        }, (size_t)bytes);
++        }, (size_t)uploadBytes);
      }
  }
  
-@@ -953,19 +1098,19 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -953,19 +1223,24 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
  // scratch IBO and return the highest index so the attribs can be sized.
  static U32 uploadClientIndices(GLBridgeCtx* cpu, U64 ptr, GLsizei count, GLenum type) {
      U32 isz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
@@ -1031,17 +2052,22 @@ index d57d4fd3..9be3f7fa 100644
 -    const void* dp = idx.data();
 -    GL_MT({
 +    size_t idxBytes = idx->size();
-+    glOnMainAsync([idx]{
++    glOnMainAsync([idx, idxBytes]{
          if (!g_scratchIbo) glGenBuffers(1, &g_scratchIbo);
          glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_scratchIbo);
 -        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)idx.size(), dp, GL_STREAM_DRAW);
 -    });
-+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)idx->size(), idx->data(), GL_STREAM_DRAW);
++        if (idxBytes > g_scratchIboCap) {
++            size_t cap = std::max<size_t>(idxBytes, g_scratchIboCap * 2);
++            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)cap, nullptr, GL_DYNAMIC_DRAW);
++            g_scratchIboCap = cap;
++        }
++        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)idxBytes, idx->data());
 +    }, idxBytes);
      return maxIdx;
  }
  
-@@ -1297,13 +1442,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1297,13 +1572,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          }
          case GL64_fn_glXSwapBuffers:
              if (g_glContext) {
@@ -1051,14 +2077,14 @@ index d57d4fd3..9be3f7fa 100644
  #ifdef __EMSCRIPTEN__
                  g_glDrew = false;
 -#endif
-+                glOnMain([&]{ readbackAndPresent(); });
++                glPostSwap([]{ readbackAndPresent(); });
 +#else
                  glOnMain([&]{ glFlush(); readbackAndPresent(); });
 +#endif
              }
              return 0;
          case GL64_fn_glXDestroyContext:
-@@ -1329,59 +1474,58 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1329,59 +1604,70 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          // Each gl* call is wrapped in GL_MT so it executes on the GL-owning
          // thread (the platform main thread on WASM; inline natively).
          case GL64_fn_glClearColor:
@@ -1115,11 +2141,23 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
          case GL64_fn_glEnable:
 -            if (g_glContext) GL_MT(glEnable((GLenum)ai(args,0)));
-+            if (g_glContext) GL_MT_ASYNC(glEnable((GLenum)ai(args,0)));
++            if (g_glContext) {
++                GLenum cap = (GLenum)ai(args,0);
++                glOnMainAsync([cap]{
++                    if (cap == GL_SCISSOR_TEST) g_glScissorOn = true;
++                    glEnable(cap);
++                });
++            }
              return 0;
          case GL64_fn_glDisable:
 -            if (g_glContext) GL_MT(glDisable((GLenum)ai(args,0)));
-+            if (g_glContext) GL_MT_ASYNC(glDisable((GLenum)ai(args,0)));
++            if (g_glContext) {
++                GLenum cap = (GLenum)ai(args,0);
++                glOnMainAsync([cap]{
++                    if (cap == GL_SCISSOR_TEST) g_glScissorOn = false;
++                    glDisable(cap);
++                });
++            }
              return 0;
          case GL64_fn_glShadeModel:
 -            if (g_glContext) GL_MT(glShadeModel((GLenum)ai(args,0)));
@@ -1143,7 +2181,16 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
          case GL64_fn_glFlush:
              if (g_glContext) {
-@@ -1869,7 +2013,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1397,7 +1683,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+             if (g_glContext) GL_MT(glFinish());
+             return 0;
+         case GL64_fn_glGetError: {
+-            if (!g_glContext) return 0;
++            if (!g_glContext || g_everSwapped) return 0;
+             U64 err = 0;
+             GL_MT(err = glGetError());
+             // Log the first handful of NONZERO GL errors with the recent fnId
+@@ -1869,7 +2155,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              return 0;
          }
          case GL64_fn_glUseProgram:
@@ -1152,7 +2199,7 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
          case GL64_fn_glDeleteProgram:
              // DEFER (no-op), same reasoning as glDeleteShader: the delete can reach
-@@ -1898,19 +2042,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1898,19 +2184,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- uniforms ---
          case GL64_fn_glUniform1i:
@@ -1177,7 +2224,7 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
          case GL64_fn_glUniform1fv: case GL64_fn_glUniform2fv:
          case GL64_fn_glUniform3fv: case GL64_fn_glUniform4fv: {
-@@ -1919,15 +2063,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1919,15 +2205,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                              fnId==GL64_fn_glUniform3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -1206,7 +2253,7 @@ index d57d4fd3..9be3f7fa 100644
                  }
              }
              return 0;
-@@ -1936,10 +2084,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1936,10 +2226,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[2]) {
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -1221,7 +2268,7 @@ index d57d4fd3..9be3f7fa 100644
                  }
              }
              return 0;
-@@ -1951,14 +2099,18 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1951,14 +2241,18 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  int dim = fnId==GL64_fn_glUniformMatrix2fv?2 : fnId==GL64_fn_glUniformMatrix3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 1024) {
@@ -1248,7 +2295,7 @@ index d57d4fd3..9be3f7fa 100644
                  }
              }
              return 0;
-@@ -1974,21 +2126,21 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1974,21 +2268,21 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint buf = (GLuint)ai(args,1);
                  if (tgt == GL_ARRAY_BUFFER) g_arrayBuf = buf;
                  else if (tgt == GL_ELEMENT_ARRAY_BUFFER) curClientVao().elemBuf = buf;
@@ -1277,7 +2324,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          }
-@@ -1996,10 +2148,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1996,10 +2290,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[3]) {
                  GLsizeiptr size = (GLsizeiptr)args.a[2];
                  if (size > 0) {
@@ -1294,7 +2341,7 @@ index d57d4fd3..9be3f7fa 100644
                  }
              }
              return 0;
-@@ -2015,14 +2169,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2015,14 +2311,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLuint idx = (GLuint)ai(args,0);
                  if (idx < 16) curClientVao().a[idx].enabled = true;
@@ -1311,7 +2358,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          case GL64_fn_glVertexAttribPointer: {
-@@ -2040,7 +2194,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2040,7 +2336,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      if (c.ptr) return 0;
                  }
                  const void* off = (const void*)(uintptr_t)ptr;
@@ -1320,7 +2367,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          }
-@@ -2048,13 +2202,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2048,13 +2344,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[1]) genObjects(cpu, args, GenKind::VertexArray);
              return 0;
          case GL64_fn_glBindVertexArray:
@@ -1336,7 +2383,7 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
  
          // --- draws --- (bind our depth-equipped offscreen FBO first, like glEnd)
-@@ -2062,7 +2216,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2062,7 +2358,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum mode=(GLenum)ai(args,0); GLint first=(GLint)ai(args,1); GLsizei count=(GLsizei)ai(args,2);
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)first + (U64)count);
@@ -1345,7 +2392,7 @@ index d57d4fd3..9be3f7fa 100644
                                glDrawArrays(mode, first, count); });
                  g_glDrew = true;
              }
-@@ -2080,7 +2234,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2080,9 +2376,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      indices = nullptr;
                      if (hasClientAttribs()) uploadClientAttribs(cpu, (U64)maxIdx + 1);
                  }
@@ -1353,8 +2400,11 @@ index d57d4fd3..9be3f7fa 100644
 +                glOnMainAsync([mode, count, type, indices, clientIdx]{ bindGuestFbos();
                                glDrawElements(mode, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
++                g_diagDraws.fetch_add(1, std::memory_order_relaxed);
                  g_glDrew = true;
-@@ -2094,7 +2248,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+             }
+             return 0;
+@@ -2094,7 +2391,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  bool clientIdx = !curClientVao().elemBuf && args.a[5] && count > 0;
                  if (clientIdx) { uploadClientIndices(cpu, args.a[5], count, type); indices = nullptr; }
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)end + 1);
@@ -1363,7 +2413,16 @@ index d57d4fd3..9be3f7fa 100644
                                glDrawRangeElements(mode, start, end, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
                  g_glDrew = true;
-@@ -2282,57 +2436,69 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2124,7 +2421,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+                 GLenum tgt = (GLenum)ai(args,0); GLuint fb = (GLuint)ai(args,1);
+                 if (tgt != GL_READ_FRAMEBUFFER) g_guestDrawFbo = fb;
+                 if (tgt != GL_DRAW_FRAMEBUFFER) g_guestReadFbo = fb;
+-                GL_MT(bindGuestFbos());
++                GL_MT_ASYNC(bindGuestFbos());
+             }
+             return 0;
+         case GL64_fn_glCheckFramebufferStatus: {
+@@ -2282,57 +2579,69 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- modern state ---
          case GL64_fn_glBlendFunc:
@@ -1450,7 +2509,7 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
          case GL64_fn_glPixelStorei:
              if (g_glContext) {
-@@ -2349,11 +2515,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2349,11 +2658,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      case GL_PACK_SKIP_PIXELS: g_pack.skipPixels = v; return 0;
                      case GL_PACK_ALIGNMENT: g_pack.alignment = v; return 0;
                  }
@@ -1464,7 +2523,7 @@ index d57d4fd3..9be3f7fa 100644
              return 0;
  
          // --- textures (modern) ---
-@@ -2361,7 +2527,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2361,7 +2670,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum unit = (GLenum)ai(args,0);
                  g_activeUnit = unit - GL_TEXTURE0;
@@ -1473,7 +2532,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          case GL64_fn_glGenTextures:
-@@ -2372,7 +2538,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2372,7 +2681,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = hostTexTarget((GLenum)ai(args,0)); GLuint tex = (GLuint)ai(args,1);
                  if (g_activeUnit < 32 && (tgt == GL_TEXTURE_2D || tgt == GL_TEXTURE_CUBE_MAP))
                      g_boundTex[g_activeUnit][tgt == GL_TEXTURE_CUBE_MAP ? 1 : 0] = tex;
@@ -1482,7 +2541,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          case GL64_fn_glDeleteTextures:
-@@ -2386,13 +2552,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2386,13 +2695,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glTexParameteri:
              if (g_glContext) {
                  GLenum pn = (GLenum)ai(args,1);
@@ -1498,7 +2557,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          case GL64_fn_glTexImage2D: {
-@@ -2406,22 +2572,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2406,22 +2715,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      if (conv) g_texConv[tex] = TexConv{true, forceAlpha};
                      else g_texConv.erase(tex);
                  }
@@ -1532,7 +2591,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          }
-@@ -2434,32 +2604,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2434,32 +2747,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      auto it = g_texConv.find(boundTexture(tgt));
                      if (it != g_texConv.end()) tc = it->second;
                      bool conv = tc.converted || uploadNeedsConvert(GL_RGBA8, fmt, type);
@@ -1585,7 +2644,7 @@ index d57d4fd3..9be3f7fa 100644
              }
              return 0;
          }
-@@ -2609,4 +2788,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
+@@ -2609,4 +2931,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
      return glBridgeImpl(&ctx, fnId, argsAddr);
  }
  
@@ -1756,8 +2815,19 @@ index a8ecec8a..74f161df 100644
  
      // Inbound assembly buffer (a request may straddle recvBuffer chunks).
      std::vector<uint8_t> in;
+diff --git a/source/x11wire/xwirepresent.h b/source/x11wire/xwirepresent.h
+index ffce905c..87d7b09a 100644
+--- a/source/x11wire/xwirepresent.h
++++ b/source/x11wire/xwirepresent.h
+@@ -115,5 +115,6 @@ void xwireForwardSdlEvent(const SDL_Event& e);
+ // FROM the main thread it runs inline. Safe before any sink is installed (still
+ // pumped by the main loop). Defined in xwirepresentSDL.cpp.
+ void xwireRunOnMainThread(const std::function<void()>& fn);
++void xwirePostToMainThread(std::function<void()> fn);
+ 
+ #endif
 diff --git a/source/x11wire/xwirepresentSDL.cpp b/source/x11wire/xwirepresentSDL.cpp
-index 7fb8b56e..47c242fe 100644
+index 7fb8b56e..caaac7b9 100644
 --- a/source/x11wire/xwirepresentSDL.cpp
 +++ b/source/x11wire/xwirepresentSDL.cpp
 @@ -50,6 +50,7 @@
@@ -1768,7 +2838,17 @@ index 7fb8b56e..47c242fe 100644
  extern "C" EMSCRIPTEN_KEEPALIVE void bw64_set_pointer_lock(int on) {
      g_pointerLocked.store(on != 0, std::memory_order_relaxed);
  }
-@@ -73,13 +74,23 @@ struct MainThreadJob {
+@@ -66,20 +67,32 @@ namespace {
+ // the main loop drains (drainMainThreadWork below, from tickXWirePresent) and
+ // blocks the caller until it has run.
+ struct MainThreadJob {
+-    const std::function<void()>* fn;
++    const std::function<void()>* fn = nullptr;
++    std::function<void()> ownedFn;
+     std::mutex m;
+     std::condition_variable cv;
+     bool done = false;
++    bool fireAndForget = false;
  };
  std::mutex g_mtwMutex;
  std::deque<MainThreadJob*> g_mtwQueue;
@@ -1793,7 +2873,35 @@ index 7fb8b56e..47c242fe 100644
              job = g_mtwQueue.front();
              g_mtwQueue.pop_front();
          }
-@@ -355,16 +366,18 @@ public:
+@@ -91,17 +104,22 @@ void drainMainThreadWork() {
+         // waiter orphans). Contain the throw and ALWAYS signal done so the guest can
+         // make progress (or fail) instead of livelocking the whole VM.
+         try {
+-            (*job->fn)();
++            if (job->fireAndForget) job->ownedFn();
++            else (*job->fn)();
+         } catch (const std::exception& e) {
+             klog_fmt("BW64 drainMainThreadWork: hopped job threw std::exception: %s (job signaled anyway)", e.what());
+         } catch (...) {
+             klog_fmt("BW64 drainMainThreadWork: hopped job threw non-std exception (job signaled anyway)");
+         }
+-        {
+-            std::lock_guard<std::mutex> lk(job->m);
+-            job->done = true;
++        if (job->fireAndForget) {
++            delete job;
++        } else {
++            {
++                std::lock_guard<std::mutex> lk(job->m);
++                job->done = true;
++            }
++            job->cv.notify_one();
+         }
+-        job->cv.notify_one();
+     }
+ }
+ 
+@@ -355,16 +373,18 @@ public:
          }
  
          // Blit the latest frame and present.
@@ -1815,7 +2923,7 @@ index 7fb8b56e..47c242fe 100644
              // First real guest frame — retire the loading screen.
              KSystem::bootProgressPercent = -1;
  
-@@ -524,10 +537,27 @@ void xwireRunOnMainThread(const std::function<void()>& fn) {
+@@ -524,22 +544,71 @@ void xwireRunOnMainThread(const std::function<void()>& fn) {
      if (isMainthread()) { fn(); return; }
      MainThreadJob job;
      job.fn = &fn;
@@ -1843,7 +2951,35 @@ index 7fb8b56e..47c242fe 100644
      std::unique_lock<std::mutex> lk(job.m);
      job.cv.wait(lk, [&]{ return job.done; });
  }
-@@ -535,11 +565,15 @@ void xwireRunOnMainThread(const std::function<void()>& fn) {
+ 
++void xwirePostToMainThread(std::function<void()> fn) {
++    if (isMainthread()) { fn(); return; }
++    auto* job = new MainThreadJob();
++    job->ownedFn = std::move(fn);
++    job->fireAndForget = true;
++    bool shouldNotify = false;
++    {
++        std::lock_guard<std::mutex> lk(g_mtwMutex);
++        g_mtwQueue.push_back(job);
++#ifdef __EMSCRIPTEN__
++        if (!g_drainScheduled) {
++            g_drainScheduled = true;
++            shouldNotify = true;
++        }
++#endif
++    }
++#ifdef __EMSCRIPTEN__
++    if (shouldNotify) {
++        if (auto target = g_platformThread.load(std::memory_order_acquire)) {
++            emscripten_proxy_async(g_mainWorkQueue, target, [](void*) { drainMainThreadWork(); }, nullptr);
++        } else {
++            std::lock_guard<std::mutex> lk(g_mtwMutex);
++            g_drainScheduled = false;
++        }
++    }
++#endif
++}
++
  // Drive present + input from the main loop (main thread). Safe to call when no
  // sink is installed.
  void tickXWirePresent() {
