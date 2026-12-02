@@ -9,7 +9,9 @@
 
 ## In progress
 
-- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. It reached the original notice, but clicking OK left the notice open. A runtime trace confirmed Chromium sent both the click and an Enter keypress to the X11 bridge. The target window only selected ExposureMask, The parent chain leads to an input-selecting window owned by a separate X connection. The [cross-connection routing experiment](advanced/boxedwine64-input-routing.patch) is a replacement for the earlier drawable-only experiment. It compiled and is in local browser testing.
+- A deployed Chromium session reported a memory-related crash. The updated launcher streams archive parts into the final buffer and transfers that buffer directly to MEMFS, reducing duplicate allocations during boot. This change is being verified independently of the guest input work.
+
+- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. It reached the original notice, but clicking OK left the notice open. A runtime trace confirmed Chromium sent both the click and an Enter keypress to the X11 bridge. The target window only selected ExposureMask, The parent chain leads to an input-selecting window owned by a separate X connection. The [cross-connection routing experiment](advanced/boxedwine64-input-routing.patch) is a replacement for the earlier drawable-only experiment. It compiled and an offline browser test delivered mouse presses and keyboard events to that input-selecting connection. The notice stayed open and the Web Audio tap measured silence after input.
 - The user authorized dismissing the first-run terms dialog in the temporary offline test. Reaching the dialog confirms graphics but does not confirm input.
 - The Geometry Dash library is maintained in the private repository with a static GitHub Pages workflow for `games.cloudwaddie.com`. The hosted build uses the same runtime launcher and supplies a same-origin archive in the engine's existing chunked format. The public toolkit has no game archives.
 

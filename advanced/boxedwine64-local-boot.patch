@@ -1,7 +1,8 @@
 diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-launcher.js
 --- a/project/emscripten/wine64-launcher.js
 +++ b/project/emscripten/wine64-launcher.js
-@@ -101,8 +101,11 @@
+@@ -100,10 +100,13 @@
+         var m = new RegExp("[?&]" + key + "=([^&#]*)").exec(window.location.search);
          return m ? decodeURIComponent(m[1].replace(/\+/g, " ")) : null;
      }
 -    var BASE = param("base");
@@ -15,14 +16,18 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
 +    var CHUNKED = !!localBoot || param("chunked") === "1"; // fetch zips as <zip>.partNNN via manifest
      // Lazy rootfs (M7): don't
      // download wine64.zip (~196MB) up front — mount it FROM ITS URL. The C++
-@@ -119,5 +122,5 @@
+     // side (source/io/fszipurl.cpp) fetches 512KB block ranges on demand with
+@@ -118,7 +121,7 @@
+     // runner's own environment (see deploy-pages.yml — the gating smoke now
      // certifies the ?lazy=0 escape hatch, and the non-gating lazy smoke
      // remains as the runner monitor).
 -    var LAZY = param("lazy") !== "0";
 +    var LAZY = !localBoot && param("lazy") !== "0";
      var wineZipArg = "wine64.zip"; // replaced by a bw64url: spec in lazy mode
      // 32-bit Windows programs (M22): the i386 half of the same Debian wine
-@@ -159,8 +162,8 @@
+     // build (tools/rootfs64/build-wine32-zip.py). ALWAYS mounted lazily from
+@@ -158,10 +161,10 @@
+         SESSION = USE_PREFIX && opts.session !== false;
      }
      // Initial config from the URL (?boot / ?novideo / ?p / ?session).
 -    applyRunConfig(param("p"), {
@@ -33,20 +38,26 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
 +        session: !localBoot && param("session") !== "0"
      });
 
-@@ -171,5 +174,5 @@
+     // --- DOM hooks ----------------------------------------------------------
+@@ -170,7 +173,7 @@
+     var spinnerElement = document.getElementById("spinner");
 
      function setStatusText(text) {
 -        if (statusElement) statusElement.innerHTML = text;
 +        if (statusElement) statusElement.textContent = text;
      }
 
-@@ -198,4 +201,5 @@
+     // The env every prefix-using process shares. Identical HOME / WINEPREFIX /
+@@ -197,6 +200,7 @@
+         ];
          // TEMP D3D bring-up: ?winedbg=<channels> sets WINEDEBUG for the reload
          // (?session=0) path so we can see loaddll/d3d failures. Remove before ship.
 +        if (localBoot) e.push("WINEDLLOVERRIDES=winepulse.drv=d");
          var wd = param("winedbg");
          if (wd) e.push("WINEDEBUG=" + wd);
-@@ -220,5 +224,9 @@
+         return e;
+@@ -219,7 +223,11 @@
+
      // --- build the wine64 argv ----------------------------------------------
      function buildArguments() {
 -        var args = ["-root", ROOT, "-zip", GLIBC_ZIP, "-zip", wineZipArg];
@@ -57,7 +68,9 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
 +        args.push("-zip", GLIBC_ZIP, "-zip", wineZipArg);
          if (wine32ZipArg) args.push("-zip", wine32ZipArg);
          // The pre-booted prefix is a third overlay; mount it only when we'll use
-@@ -259,5 +267,6 @@
+         // it, so the bare --version / ?boot=1 paths stay byte-for-byte unchanged.
+@@ -258,7 +266,8 @@
+             // a populated prefix and does NOT run wineboot --init. (Legacy
              // reload-per-app path; ?session=0.)
              prefixEnv().forEach(function (kv) { args.push("-env", kv); });
 -            wineProgArgv(PROG).forEach(function (tok) { args.push(tok); });
@@ -65,20 +78,119 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
 +            else wineProgArgv(PROG).forEach(function (tok) { args.push(tok); });
          } else {
              // Bare wine64 --version (correctness boot, no prefix needed).
-@@ -440,4 +449,5 @@
+             args.push("-env", "WINEDLLPATH=/usr/lib/x86_64-linux-gnu/wine");
+@@ -353,8 +362,8 @@
+     function dropBytesIntoVfs(name, bytes) {
+         return whenFsReady().then(function (r) {
+             try {
+-                if (r.fs) r.fs.createDataFile("/", name, bytes, true, true);
+-                else r.M.FS_createDataFile("/", name, bytes, true, true);
++                if (r.fs) r.fs.createDataFile("/", name, bytes, true, true, true);
++                else r.M.FS_createDataFile("/", name, bytes, true, true, true);
+             } catch (e) {
+                 console.log("createDataFile " + name + " failed: " + e);
+                 throw e;
+@@ -390,40 +399,49 @@
+         return fetchChunkedBytes(name, onProgress);
+     }
+
+-    // Chunked: read the manifest, then pull the parts IN PARALLEL and stitch them
+-    // into <name>. split(1) emits fixed-size parts (manifest chunkBytes) with only
+-    // the last one short, so part i's bytes belong at exactly i*chunkBytes — each
+-    // fetch writes straight into the preallocated buffer, no concatenation copy,
+-    // and the parts ride the network concurrently instead of back-to-back.
+-    function fetchChunkedBytes(name, onProgress) {
+-        return fetch(BASE + name + ".manifest.json", fetchOpts()).then(function (resp) {
+-            if (!resp.ok) throw new Error("fetch " + name + ".manifest.json -> HTTP " + resp.status);
+-            return resp.json();
+-        }).then(function (manifest) {
+-            var parts = manifest.parts || [name];
+-            var total = Number(manifest.totalBytes) || 0;
+-            var chunk = Number(manifest.chunkBytes) || 0;
+-            if (!chunk && parts.length > 1) {
+-                throw new Error(name + ".manifest.json: multi-part manifest without chunkBytes");
+-            }
+-            var out = new Uint8Array(total);
+-            var assembled = 0;
+-            return Promise.all(parts.map(function (part, i) {
+-                return fetchBytes(BASE + part, part, onProgress).then(function (bytes) {
+-                    var offset = i * chunk;
+-                    if (offset + bytes.length > total) {
+-                        throw new Error(name + ": part " + part + " overflows manifest totalBytes");
++    // Stream each part directly into its final range. Buffering the full parts
++    // before assembly kept up to two extra copies of large archives alive.
++    async function fetchChunkedBytes(name, onProgress) {
++        var response = await fetch(BASE + name + ".manifest.json", fetchOpts());
++        if (!response.ok) throw new Error("fetch " + name + ".manifest.json -> HTTP " + response.status);
++        var manifest = await response.json();
++        var parts = manifest.parts || [name];
++        var total = Number(manifest.totalBytes);
++        var chunk = Number(manifest.chunkBytes) || total;
++        if (!Number.isSafeInteger(total) || total <= 0 ||
++            !Number.isSafeInteger(chunk) || chunk <= 0 ||
++            !Array.isArray(parts) || parts.length !== Math.ceil(total / chunk)) {
++            throw new Error(name + ": invalid archive manifest");
++        }
++
++        var out = new Uint8Array(total);
++        await Promise.all(parts.map(async function (part, index) {
++            var response = await fetch(BASE + part, fetchOpts());
++            if (!response.ok) throw new Error("fetch " + part + " -> HTTP " + response.status);
++            var offset = index * chunk;
++            var expected = Math.min(chunk, total - offset);
++            var received = 0;
++            var reader = response.body.getReader();
++            try {
++                while (true) {
++                    var result = await reader.read();
++                    if (result.done) break;
++                    if (received + result.value.length > expected) {
++                        await reader.cancel();
++                        throw new Error(part + ": more bytes than the archive manifest declares");
+                     }
+-                    out.set(bytes, offset);
+-                    assembled += bytes.length;
+-                });
+-            })).then(function () {
+-                if (total && assembled !== total) {
+-                    throw new Error(name + ": assembled " + assembled + " bytes, manifest said " + total);
++                    out.set(result.value, offset + received);
++                    received += result.value.length;
++                    if (onProgress) onProgress(part, received, expected);
+                 }
+-                return out;
+-            });
+-        });
++            } finally {
++                reader.releaseLock();
++            }
++            if (received !== expected) {
++                throw new Error(part + ": received " + received + " of " + expected + " bytes");
++            }
++        }));
++        return out;
+     }
+
+     // --- start the rootfs downloads ------------------------------------------
+@@ -439,6 +457,7 @@
+         if (LAZY) names = [GLIBC_ZIP]; // wine64.zip mounts lazily from its URL
          if (USE_PREFIX) names.push(PREFIX_ZIP);
          if (EXTRA_ZIP) names.push(EXTRA_ZIP);
 +        if (localBoot) names.push(SHIM_ZIP, APP_ZIP);
          return names;
      }
-@@ -449,5 +459,5 @@
+
+@@ -448,7 +467,7 @@
+     // split parts via the manifest (GitHub Pages). URLs are absolutized because
      // the sync XHR runs on pthread workers whose base URL is not the page's.
      function resolveLazyWineSpec() {
 -        var w32 = param("wine32") === "0" ? Promise.resolve(null) :
 +        var w32 = localBoot || param("wine32") === "0" ? Promise.resolve(null) :
              lazySpecFor(WINE32_ZIP).catch(function () { return null; });
          var w64 = LAZY ? lazySpecFor(WINE_ZIP) : Promise.resolve(null);
-@@ -511,5 +521,10 @@
+         return Promise.all([w64, w32]).then(function (specs) {
+@@ -510,7 +529,12 @@
+         if (!zipDownloads) zipDownloads = {};
          neededZips().forEach(function (name) {
              if (zipDownloads[name]) return; // already in flight / cached
 -            zipDownloads[name] = fetchZipBytes(name, aggregateProgress);
@@ -90,23 +202,39 @@ diff --git a/project/emscripten/wine64-launcher.js b/project/emscripten/wine64-l
 +            }
              // Swallow here only to avoid unhandled-rejection console noise before
              // loadFilesystem chains on; IT surfaces the error to the user.
-@@ -1194,4 +1209,5 @@
+             zipDownloads[name].catch(function () {});
+@@ -1110,7 +1134,7 @@
+         Promise.all(names.map(function (name) { return downloads[name]; }))
+             .then(function (allBytes) {
+                 // createDataFile is synchronous-cheap; do them in order. After a
+-                // zip's bytes are copied into MEMFS (what wine actually reads),
++                // zip's buffer is handed to MEMFS (what Wine actually reads),
+                 // DROP the JS-side Uint8Array (M8): startZipDownloads kept it as
+                 // an in-page-relaunch cache, but that doubled peak memory — each
+                 // ~50-196MB zip was resident BOTH in MEMFS and in zipDownloads.
+@@ -1193,6 +1217,7 @@
+         window.Module = {
              arguments: [],
              canvas: canvas,
 +            locateFile: localBoot ? (path) => BASE + path : undefined,
              preRun: [function () {
                  // Inside preRun the `Module` identifier is the LIVE Emscripten
-@@ -1243,5 +1259,5 @@
+                 // module (the one that actually owns FS / run dependencies), which
+@@ -1242,7 +1267,7 @@
+             var s = document.createElement("script");
              s.id = "boxedwine64-module-script";
              s.async = true;
 -            s.src = "boxedwine64.js";
 +            s.src = localBoot ? BASE + "boxedwine64.js" : "boxedwine64.js";
              document.body.appendChild(s);
          }
-@@ -1532,5 +1548,5 @@
+         if (window.crossOriginIsolated || typeof window.crossOriginIsolated === "undefined") {
+@@ -1531,7 +1556,7 @@
+     // it during preRun BEFORE wine boots — restored files are then part of the
      // very first VFS scan (no post-boot cache registration needed) and shadow
      // the zip contents naturally. ?persist=0 disables both halves.
 -    var PERSIST = param("persist") !== "0";
 +    var PERSIST = !localBoot && param("persist") !== "0";
      var PERSIST_DB = "bw64persist", PERSIST_STORE = "files";
      var PERSIST_FILE_CAP = 16 * 1024 * 1024;       // skip single files above this
+     var PERSIST_SKIP = { ".bw64clip.txt": 1, ".bw64clip.out": 1, ".bw64clip.tmp": 1 };
