@@ -9,7 +9,7 @@
 
 ## In progress
 
-- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. The source change is in `/workspace/work/boxed64-source/source/x11wire/xwireconnection.cpp`. It has built successfully and is undergoing a browser test.
+- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. The [experiment patch](advanced/boxedwine64-input-experiment.patch) applies to the pinned Boxedwine64 checkout before building. It compiled successfully. The first browser session ended before interaction could be tested, so a new test is running.
 - The user authorized dismissing the first-run terms dialog in the temporary offline test. Reaching the dialog confirms graphics but does not confirm input.
 - The Geometry Dash library is intended for `CloudWaddie/private-games` with `games.cloudwaddie.com`, after gameplay is confirmed. The repository is private and Pages is disabled. GitHub's Pages API denied the current integration access. Access-controlled GitHub Pages requires an Enterprise Cloud organization, so the personal repo's privacy does not protect deployed binaries.
 

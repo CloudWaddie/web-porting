@@ -1,0 +1,17 @@
+diff --git a/source/x11wire/xwireconnection.cpp b/source/x11wire/xwireconnection.cpp
+index 9a445f2..4afaef6 100644
+--- a/source/x11wire/xwireconnection.cpp
++++ b/source/x11wire/xwireconnection.cpp
+@@ -2028,6 +2028,12 @@ void XWireConnection::deliverInputEvents() {
+     {
+         std::lock_guard<std::mutex> lk(srv.regMutex);
+         pw = srv.presentWindow;
++        // OpenGL can update the canvas before the GDI compositor changes
++        // its base window. Send input to the window whose frame is displayed.
++        const auto gl = srv.windows.find(srv.glPresentDrawable);
++        if (gl != srv.windows.end() && gl->second.mapped && !gl->second.isRoot) {
++            pw = gl->first;
++        }
+         if (!pw) return;
+         // Owner check: the presented (base) window's id base must match ours, so
+         // only one connection drains the shared host input queue.
