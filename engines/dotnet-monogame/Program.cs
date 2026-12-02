@@ -292,6 +292,11 @@ public static partial class MonoGameWasmHost
             if (gdm != null)
             {
                 var gdmType = gdm.GetType();
+                var gd = gdmType.GetProperty("GraphicsDevice")?.GetValue(gdm);
+                var pp = gd?.GetType().GetProperty("PresentationParameters")?.GetValue(gd);
+                var curW = pp?.GetType().GetProperty("BackBufferWidth")?.GetValue(pp);
+                var curH = pp?.GetType().GetProperty("BackBufferHeight")?.GetValue(pp);
+                if (curW is int cw && curH is int ch && cw == width && ch == height) return;
                 gdmType.GetProperty("PreferredBackBufferWidth")?.SetValue(gdm, width);
                 gdmType.GetProperty("PreferredBackBufferHeight")?.SetValue(gdm, height);
                 gdmType.GetMethod("ApplyChanges")?.Invoke(gdm, null);

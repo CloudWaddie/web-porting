@@ -88,7 +88,7 @@ index 6b17e257..0c60571e 100644
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
 diff --git a/source/opengl/gl64bridge.cpp b/source/opengl/gl64bridge.cpp
-index d57d4fd3..16729350 100644
+index d57d4fd3..fd0ede0e 100644
 --- a/source/opengl/gl64bridge.cpp
 +++ b/source/opengl/gl64bridge.cpp
 @@ -155,23 +155,54 @@ SDL_GLContext g_glContext    = nullptr;
@@ -175,7 +175,7 @@ index d57d4fd3..16729350 100644
          attr.renderViaOffscreenBackBuffer = true;
          // A canvas can hold only ONE context. The page's "#canvas" is already
          // owned by SDL's emscripten renderer (SDL_CreateRenderer makes a WebGL
-@@ -574,20 +609,44 @@ bool ensureContext() {
+@@ -574,20 +609,51 @@ bool ensureContext() {
  #endif // __EMSCRIPTEN__
  }
  
@@ -184,6 +184,13 @@ index d57d4fd3..16729350 100644
 -    if (w <= 0 || h <= 0) return;
 -    if (w == g_drawW && h == g_drawH && g_glContext) return;
 -    g_drawW = w; g_drawH = h;
++static std::atomic<unsigned> g_presentedFrames{0};
++#ifdef __EMSCRIPTEN__
++// Frames presented to #gl64canvas so far; polled by the page for its FPS badge.
++extern "C" EMSCRIPTEN_KEEPALIVE unsigned bw64_presented_frames() {
++    return g_presentedFrames.load(std::memory_order_relaxed);
++}
++#endif
 +static std::atomic<int> g_fsTargetW{0};
 +static std::atomic<int> g_fsTargetH{0};
 +static int g_guestW = 640, g_guestH = 480;
@@ -227,7 +234,7 @@ index d57d4fd3..16729350 100644
      }
  #endif
  }
-@@ -602,6 +661,72 @@ void readbackAndPresent() {
+@@ -602,6 +668,73 @@ void readbackAndPresent() {
      }
      int w = g_drawW, h = g_drawH;
      if (w <= 0 || h <= 0) return;
@@ -281,6 +288,7 @@ index d57d4fd3..16729350 100644
 +        glBindFramebuffer(GL_FRAMEBUFFER, g_emFbo);
 +        if (scissor) glEnable(GL_SCISSOR_TEST);
 +        emscripten_webgl_commit_frame();
++        g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
 +        if (getenv("BW64_GLRATE")) {
 +            const double end = emscripten_get_now();
 +            frames++;
@@ -300,7 +308,7 @@ index d57d4fd3..16729350 100644
      size_t pixels = (size_t)w * h;
      g_rgba.resize(pixels * 4);
      g_bgrx.resize(pixels * 4);
-@@ -615,18 +740,30 @@ void readbackAndPresent() {
+@@ -615,18 +748,30 @@ void readbackAndPresent() {
      // glReadPixels is bottom-up RGBA; the sink wants top-down BGRX (X11 ZPixmap
      // on a 0x00RRGGBB TrueColor visual == byte order B,G,R,X little-endian).
      for (int y = 0; y < h; y++) {
@@ -337,7 +345,7 @@ index d57d4fd3..16729350 100644
  }
  
  // --- argument decoders ------------------------------------------------------
-@@ -935,17 +1072,17 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -935,17 +1080,17 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
          U32 stride = c.stride ? (U32)c.stride : elem;
          U64 bytes = (vertexEnd - 1) * stride + elem;
          if (bytes > (64u << 20)) continue;        // corrupt range guard
@@ -362,7 +370,7 @@ index d57d4fd3..16729350 100644
      }
  }
  
-@@ -953,19 +1090,19 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -953,19 +1098,19 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
  // scratch IBO and return the highest index so the attribs can be sized.
  static U32 uploadClientIndices(GLBridgeCtx* cpu, U64 ptr, GLsizei count, GLenum type) {
      U32 isz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
@@ -389,7 +397,7 @@ index d57d4fd3..16729350 100644
      return maxIdx;
  }
  
-@@ -1329,59 +1466,58 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1329,59 +1474,58 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          // Each gl* call is wrapped in GL_MT so it executes on the GL-owning
          // thread (the platform main thread on WASM; inline natively).
          case GL64_fn_glClearColor:
@@ -474,7 +482,7 @@ index d57d4fd3..16729350 100644
              return 0;
          case GL64_fn_glFlush:
              if (g_glContext) {
-@@ -1869,7 +2005,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1869,7 +2013,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              return 0;
          }
          case GL64_fn_glUseProgram:
@@ -483,7 +491,7 @@ index d57d4fd3..16729350 100644
              return 0;
          case GL64_fn_glDeleteProgram:
              // DEFER (no-op), same reasoning as glDeleteShader: the delete can reach
-@@ -1898,19 +2034,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1898,19 +2042,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- uniforms ---
          case GL64_fn_glUniform1i:
@@ -508,7 +516,7 @@ index d57d4fd3..16729350 100644
              return 0;
          case GL64_fn_glUniform1fv: case GL64_fn_glUniform2fv:
          case GL64_fn_glUniform3fv: case GL64_fn_glUniform4fv: {
-@@ -1919,15 +2055,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1919,15 +2063,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                              fnId==GL64_fn_glUniform3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -537,7 +545,7 @@ index d57d4fd3..16729350 100644
                  }
              }
              return 0;
-@@ -1936,10 +2076,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1936,10 +2084,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[2]) {
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -552,7 +560,7 @@ index d57d4fd3..16729350 100644
                  }
              }
              return 0;
-@@ -1951,14 +2091,18 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1951,14 +2099,18 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  int dim = fnId==GL64_fn_glUniformMatrix2fv?2 : fnId==GL64_fn_glUniformMatrix3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 1024) {
@@ -579,7 +587,7 @@ index d57d4fd3..16729350 100644
                  }
              }
              return 0;
-@@ -1974,21 +2118,21 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1974,21 +2126,21 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint buf = (GLuint)ai(args,1);
                  if (tgt == GL_ARRAY_BUFFER) g_arrayBuf = buf;
                  else if (tgt == GL_ELEMENT_ARRAY_BUFFER) curClientVao().elemBuf = buf;
@@ -608,7 +616,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          }
-@@ -1996,10 +2140,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1996,10 +2148,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[3]) {
                  GLsizeiptr size = (GLsizeiptr)args.a[2];
                  if (size > 0) {
@@ -625,7 +633,7 @@ index d57d4fd3..16729350 100644
                  }
              }
              return 0;
-@@ -2015,14 +2161,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2015,14 +2169,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLuint idx = (GLuint)ai(args,0);
                  if (idx < 16) curClientVao().a[idx].enabled = true;
@@ -642,7 +650,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          case GL64_fn_glVertexAttribPointer: {
-@@ -2040,7 +2186,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2040,7 +2194,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      if (c.ptr) return 0;
                  }
                  const void* off = (const void*)(uintptr_t)ptr;
@@ -651,7 +659,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          }
-@@ -2048,13 +2194,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2048,13 +2202,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[1]) genObjects(cpu, args, GenKind::VertexArray);
              return 0;
          case GL64_fn_glBindVertexArray:
@@ -667,7 +675,7 @@ index d57d4fd3..16729350 100644
              return 0;
  
          // --- draws --- (bind our depth-equipped offscreen FBO first, like glEnd)
-@@ -2062,7 +2208,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2062,7 +2216,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum mode=(GLenum)ai(args,0); GLint first=(GLint)ai(args,1); GLsizei count=(GLsizei)ai(args,2);
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)first + (U64)count);
@@ -676,7 +684,7 @@ index d57d4fd3..16729350 100644
                                glDrawArrays(mode, first, count); });
                  g_glDrew = true;
              }
-@@ -2080,7 +2226,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2080,7 +2234,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      indices = nullptr;
                      if (hasClientAttribs()) uploadClientAttribs(cpu, (U64)maxIdx + 1);
                  }
@@ -685,7 +693,7 @@ index d57d4fd3..16729350 100644
                                glDrawElements(mode, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
                  g_glDrew = true;
-@@ -2094,7 +2240,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2094,7 +2248,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  bool clientIdx = !curClientVao().elemBuf && args.a[5] && count > 0;
                  if (clientIdx) { uploadClientIndices(cpu, args.a[5], count, type); indices = nullptr; }
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)end + 1);
@@ -694,7 +702,7 @@ index d57d4fd3..16729350 100644
                                glDrawRangeElements(mode, start, end, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
                  g_glDrew = true;
-@@ -2282,57 +2428,69 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2282,57 +2436,69 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- modern state ---
          case GL64_fn_glBlendFunc:
@@ -781,7 +789,7 @@ index d57d4fd3..16729350 100644
              return 0;
          case GL64_fn_glPixelStorei:
              if (g_glContext) {
-@@ -2349,11 +2507,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2349,11 +2515,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      case GL_PACK_SKIP_PIXELS: g_pack.skipPixels = v; return 0;
                      case GL_PACK_ALIGNMENT: g_pack.alignment = v; return 0;
                  }
@@ -795,7 +803,7 @@ index d57d4fd3..16729350 100644
              return 0;
  
          // --- textures (modern) ---
-@@ -2361,7 +2519,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2361,7 +2527,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum unit = (GLenum)ai(args,0);
                  g_activeUnit = unit - GL_TEXTURE0;
@@ -804,7 +812,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          case GL64_fn_glGenTextures:
-@@ -2372,7 +2530,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2372,7 +2538,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = hostTexTarget((GLenum)ai(args,0)); GLuint tex = (GLuint)ai(args,1);
                  if (g_activeUnit < 32 && (tgt == GL_TEXTURE_2D || tgt == GL_TEXTURE_CUBE_MAP))
                      g_boundTex[g_activeUnit][tgt == GL_TEXTURE_CUBE_MAP ? 1 : 0] = tex;
@@ -813,7 +821,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          case GL64_fn_glDeleteTextures:
-@@ -2386,13 +2544,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2386,13 +2552,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glTexParameteri:
              if (g_glContext) {
                  GLenum pn = (GLenum)ai(args,1);
@@ -829,7 +837,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          case GL64_fn_glTexImage2D: {
-@@ -2406,22 +2564,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2406,22 +2572,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      if (conv) g_texConv[tex] = TexConv{true, forceAlpha};
                      else g_texConv.erase(tex);
                  }
@@ -863,7 +871,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          }
-@@ -2434,32 +2596,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2434,32 +2604,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      auto it = g_texConv.find(boundTexture(tgt));
                      if (it != g_texConv.end()) tc = it->second;
                      bool conv = tc.converted || uploadNeedsConvert(GL_RGBA8, fmt, type);
@@ -916,7 +924,7 @@ index d57d4fd3..16729350 100644
              }
              return 0;
          }
-@@ -2609,4 +2780,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
+@@ -2609,4 +2788,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
      return glBridgeImpl(&ctx, fnId, argsAddr);
  }
  

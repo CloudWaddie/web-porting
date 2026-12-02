@@ -199,6 +199,8 @@ export async function bootMonoGame({
   let frames = 0;
   let last = performance.now();
   let stopped = false;
+  let desiredW = canvas.width;
+  let desiredH = canvas.height;
   function loop() {
     if (stopped) return;
     host.TickFrame();
@@ -208,6 +210,8 @@ export async function bootMonoGame({
       const fps = frames * 1000 / (now - last);
       console.log(`[main.js] FPS: ${fps.toFixed(1)}`);
       if (onFps) onFps(fps);
+      // Games may reset their own back buffer (e.g. from saved options); re-apply the host size.
+      host.Resize(desiredW, desiredH);
       frames = 0;
       last = now;
     }
@@ -219,6 +223,8 @@ export async function bootMonoGame({
     resize(width, height) {
       const w = Math.max(320, Math.round(width));
       const h = Math.max(240, Math.round(height));
+      desiredW = w;
+      desiredH = h;
       canvas.width = w;
       canvas.height = h;
       host.Resize(w, h);
