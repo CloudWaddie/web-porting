@@ -120,6 +120,47 @@ def main():
                     raise ValueError("Unexpected trimmed prefix64.zip contents")
             fetched.replace(cached)
 
+        # Re-split Wine into smaller parts. The service worker satisfies a
+        # lazy range by completing the containing part; upstream's 90 MiB
+        # parts therefore turned one small DLL read into a 90 MiB wait.
+        wine_parts = sorted(DESTINATION.glob("wine64.zip.part*"))
+        if wine_parts:
+            originals = []
+            for part in wine_parts:
+                old = part.with_name(part.name + ".old")
+                part.replace(old)
+                originals.append(old)
+            wine_parts = originals
+            chunk_size = 16 * 1024 * 1024
+            total = 0
+            for part in wine_parts:
+                total += part.stat().st_size
+            new_parts = []
+            out_index = 0
+            out_file = None
+            used = 0
+            for part in wine_parts:
+                with part.open("rb") as source:
+                    while True:
+                        if out_file is None or used == chunk_size:
+                            if out_file is not None:
+                                out_file.close()
+                            name = f"wine64.zip.part{out_index:03d}"
+                            new_parts.append(name)
+                            out_file = (DESTINATION / name).open("wb")
+                            out_index += 1
+                            used = 0
+                        data = source.read(min(1024 * 1024, chunk_size - used))
+                        if not data:
+                            break
+                        out_file.write(data)
+                        used += len(data)
+            if out_file is not None:
+                out_file.close()
+            for part in wine_parts:
+                part.unlink()
+            (DESTINATION / "wine64.zip.manifest.json").write_text(json.dumps({"name": "wine64.zip", "totalBytes": total, "chunkBytes": chunk_size, "parts": new_parts}, separators=(",", ":")) + "\n")
+
         prefix = DESTINATION / "prefix64.zip"
         if prefix.is_file():
             size = prefix.stat().st_size
