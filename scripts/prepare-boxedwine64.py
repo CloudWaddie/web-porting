@@ -140,7 +140,7 @@ def main():
             out_file = None
             used = 0
             for part in wine_parts:
-                with part.open("rb") as source:
+                with part.open("rb") as part_source:
                     while True:
                         if out_file is None or used == chunk_size:
                             if out_file is not None:
@@ -150,7 +150,7 @@ def main():
                             out_file = (DESTINATION / name).open("wb")
                             out_index += 1
                             used = 0
-                        data = source.read(min(1024 * 1024, chunk_size - used))
+                        data = part_source.read(min(1024 * 1024, chunk_size - used))
                         if not data:
                             break
                         out_file.write(data)
