@@ -9,6 +9,7 @@ self.addEventListener('fetch', event => {
     const headers = new Headers(response.headers);
     headers.set('Cross-Origin-Opener-Policy', 'same-origin');
     headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    const nullBody = response.status === 101 || response.status === 204 || response.status === 205 || response.status === 304;
+    return new Response(nullBody ? null : response.body, { status: response.status, statusText: response.statusText, headers });
   })());
 });
