@@ -1,8 +1,8 @@
 diff --git a/include/cpu64.h b/include/cpu64.h
-index 812c33c2..41e0ba6d 100644
+index 812c33c2..ca08fd49 100644
 --- a/include/cpu64.h
 +++ b/include/cpu64.h
-@@ -250,73 +250,139 @@ private:
+@@ -250,73 +250,140 @@ private:
      // block rebuilds). Registers are NEVER cached — ModRM recipes re-resolve
      // register values on every execution.
      struct BRecipe {
@@ -76,6 +76,7 @@ index 812c33c2..41e0ba6d 100644
          U32 recOff = 0;        // first record in blockArena
          U16 n = 0;
 +        U16 execCount = 0;
++        U64 lastExecInsn = 0;
 +        U8  jitState = 0;      // 0=cold, 1=compiled, 2=ineligible
 +        U32 lastValidatedWriteGen = 0xFFFFFFFFu;
 +        U64 nextRip0 = 0, nextRip1 = 0;
@@ -393,7 +394,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..8e884626 100644
+index f8d6017f..69ba6c5a 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -1020,18 +1021,18 @@ index f8d6017f..8e884626 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8058,20 +8419,78 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8058,20 +8419,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (endOp < 512 && b.n < BBLOCK_MAX_RECS) {
          // the instruction at the end wasn't consumed (terminators did b.n++
          // AND advanced r, so only count when the last record isn't a Jcc)
 -        if (b.n == 0 || recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8) g_bsEndOp[endOp]++;
 +        if (b.n == 0 || (recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8)) g_bsEndOp[endOp]++;
++    }
++    if (b.n == 0) {
++        return false;
      }
 -    if (b.n < 2) {
 -        return false;                               // not worth a block
-+    if (b.n == 0) {
-+        return false;
-+    }
 +    // Backward dead-flag elimination: if an ALU op's flags are guaranteed to be
 +    // completely overwritten by a later op in the same block before any reader,
 +    // mark noFlags=1 to skip flag computation at execution time.
@@ -1097,6 +1098,7 @@ index f8d6017f..8e884626 100644
 +    b.jitFn = nullptr;
 +    b.jitState = 0;
 +    b.execCount = 0;
++    b.lastExecInsn = 0;
 +    b.jitContainerSlot = 0;
 +    b.jitContainerPc = 0;
      b.startRip = startRip;
@@ -1104,7 +1106,7 @@ index f8d6017f..8e884626 100644
      b.epoch = blockEpoch;
      blockArenaCursor += b.n;
      blockStatsBuilt++;
-@@ -8085,79 +8504,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8085,79 +8505,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
@@ -1288,7 +1290,7 @@ index f8d6017f..8e884626 100644
              S64 sa, sb;
              if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
              else { sa = (S64)a; sb = (S64)bv; }
-@@ -8170,45 +8667,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8170,45 +8668,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (overflow) rflags |= X64_CF | X64_OF;
              if (size == 4) reg[m.regField].setU32((U32)res);
              else reg[m.regField].setU64(res);
@@ -1348,7 +1350,7 @@ index f8d6017f..8e884626 100644
              break;
          }
          case BK_MOV128_LD: {
-@@ -8216,10 +8711,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8216,10 +8712,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.regField] = xmm[m.rmIndex];
              } else {
@@ -1361,7 +1363,7 @@ index f8d6017f..8e884626 100644
              break;
          }
          case BK_MOV128_ST: {
-@@ -8227,17 +8721,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8227,17 +8722,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.rmIndex] = xmm[m.regField];
              } else {
@@ -1382,7 +1384,7 @@ index f8d6017f..8e884626 100644
              U64 dLo = xmm[m.regField].lo, dHi = xmm[m.regField].hi;
              switch (rec.sub) {
                  case 0x54: case 0xDB: xmm[m.regField].lo = dLo & srcLo;  xmm[m.regField].hi = dHi & srcHi;  break;
-@@ -8245,14 +8738,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8245,14 +8739,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
                  case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
                  default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
              }
@@ -1406,7 +1408,7 @@ index f8d6017f..8e884626 100644
              U32 elemBits = rec.sub;
              U64 mask = (1ULL << elemBits) - 1;
              U64 outLo = 0, outHi = 0;
-@@ -8262,126 +8762,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8262,126 +8763,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              }
              xmm[m.regField].lo = outLo;
              xmm[m.regField].hi = outHi;
@@ -1973,7 +1975,7 @@ index f8d6017f..8e884626 100644
  // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
  // totals at the run-loop poll cadence; a line is logged every ~100M guest
  // instructions (wine sessions are usually killed, so no atexit report).
-@@ -8389,17 +9289,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8389,17 +9290,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
  // (the "what to implement next" list), logged with the totals.
  
  void CPU64::blockStatsMaybeReport() {
@@ -1995,7 +1997,7 @@ index f8d6017f..8e884626 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9308,182 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9309,191 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2177,8 +2179,17 @@ index f8d6017f..8e884626 100644
 +            prev = bp;
 +        } else {
 +            n = execBlock(*bp);
-+            if (bp->jitState == 0 && ++bp->execCount >= 32) {
-+                compileBlockToWasm(*bp);
++            if (bp->jitState == 0) {
++                U64 now = instructionCount;
++                // Hotness is a rate, not a lifetime count. Wine/loader code
++                // executes thousands of cold blocks a few dozen times during
++                // boot; compiling all of them costs far more Wasm compilation
++                // time than they save. Reset the counter when hits are sparse,
++                // while genuinely hot loops still compile after 32 quick hits.
++                if (!bp->execCount || now - bp->lastExecInsn > 500000) bp->execCount = 1;
++                else if (bp->execCount < 0xFFFF) bp->execCount++;
++                bp->lastExecInsn = now;
++                if (bp->execCount >= 32) compileBlockToWasm(*bp);
 +            }
 +            prev = bp;
 +        }
@@ -2199,10 +2210,10 @@ index f8d6017f..8e884626 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..dc175a3d
+index 00000000..a4b1cfda
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3107 @@
+@@ -0,0 +1,3138 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2461,7 +2472,7 @@ index 00000000..dc175a3d
 +                // A trace exit target that is already decoded is by definition on a
 +                // hot path. Don't wait for 32 independent entry executions before
 +                // compiling it; one more interpreter execution will now compile it.
-+                if (bw.jitState == 0 && bw.execCount < 31) bw.execCount = 31;
++                if (bw.jitState == 0 && bw.execCount < 31) { bw.execCount = 31; bw.lastExecInsn = cpu->instructionCount; }
 +            }
 +        }
 +        g_jitChainMiss.fetch_add(1, std::memory_order_relaxed);
@@ -4190,9 +4201,18 @@ index 00000000..dc175a3d
 +    // branch to $dispatch; otherwise store targetRip and exit trace.
 +    void emitBranchTo(U64 targetRip, U32 insnsDone,
 +                      const std::unordered_map<U64, U32>& ripToIdx,
-+                      U32 dispatchDepth, U32 exitDepth) {
++                      U32 dispatchDepth, U32 exitDepth, U32 naturalAfterIdx = 0xFFFFFFFFu) {
 +        code.localGet(L_RAN); code.i32Const((S32)insnsDone); code.u8(0x6A); code.localTee(L_RAN);
 +        auto it = ripToIdx.find(targetRip);
++        // Block bodies are laid out in trace order inside the nested Wasm
++        // block structure. When control reaches the end of body k it naturally
++        // falls through the next `end` opcode into body k+1; emitting the
++        // general dispatch jump in that case costs several instructions for
++        // every tiny x86 basic block.
++        if (it != ripToIdx.end() && naturalAfterIdx != 0xFFFFFFFFu && it->second == naturalAfterIdx + 1) {
++            code.u8(0x1A); // drop the duplicated L_RAN left by localTee
++            return;
++        }
 +        if (it != ripToIdx.end()) {
 +            // If ran < 4096: pc = idx; br $dispatch; else store rip & br $exit
 +            code.i32Const(4096); code.u8(0x49); // i32.lt_u
@@ -4231,10 +4251,9 @@ index 00000000..dc175a3d
 +    // exit to the host block cache. This is not a call-stack prediction that
 +    // can be wrong: the target RIP itself fully determines the next block, so
 +    // any match is exact.
-+    void emitDynamicBranchToLocal(U32 targetLocal,
++    void emitDynamicBranchToLocalBody(U32 targetLocal,
 +                             const std::unordered_map<U64, U32>& ripToIdx,
 +                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth) {
-+        code.localGet(L_RAN); code.i32Const((S32)insnsDone); code.u8(0x6A); code.localSet(L_RAN);
 +        for (const auto& it : ripToIdx) {
 +            code.localGet(targetLocal); code.i64Const((S64)it.first); code.u8(0x51); // i64.eq
 +            code.u8(0x04); code.u8(0x40); // if target == this block
@@ -4264,9 +4283,30 @@ index 00000000..dc175a3d
 +        code.br(exitDepth);
 +    }
 +
++    void emitDynamicBranchToLocal(U32 targetLocal,
++                             const std::unordered_map<U64, U32>& ripToIdx,
++                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth,
++                             U64 naturalRip = 0) {
++        code.localGet(L_RAN); code.i32Const((S32)insnsDone); code.u8(0x6A); code.localSet(L_RAN);
++        if (!naturalRip) {
++            emitDynamicBranchToLocalBody(targetLocal, ripToIdx, insnsDone, dispatchDepth, exitDepth);
++            return;
++        }
++        // Trace layout places the post-call continuation after the inlined
++        // callee subgraph. When RET/JMP_IND lands exactly there, do nothing:
++        // execution physically falls into the next body without a dispatch
++        // loop, br_table, chain lookup, or long sequence of comparisons.
++        code.localGet(targetLocal); code.i64Const((S64)naturalRip); code.u8(0x51);
++        code.u8(0x04); code.u8(0x40); // if natural next body: fall through
++        code.u8(0x05); // else
++        emitDynamicBranchToLocalBody(targetLocal, ripToIdx, insnsDone, dispatchDepth + 1, exitDepth + 1);
++        code.u8(0x0B);
++    }
++
 +    void emitDynamicBranchTo(const std::unordered_map<U64, U32>& ripToIdx,
-+                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth) {
-+        emitDynamicBranchToLocal(L_A, ripToIdx, insnsDone, dispatchDepth, exitDepth);
++                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth,
++                             U64 naturalRip = 0) {
++        emitDynamicBranchToLocal(L_A, ripToIdx, insnsDone, dispatchDepth, exitDepth, naturalRip);
 +    }
 +    };
 +
@@ -5072,16 +5112,15 @@ index 00000000..dc175a3d
 +                    em.emitEvalCC(rec.sub);
 +                    c.u8(0x04); c.u8(0x40); // if (taken)
 +                    em.emitBranchTo(takenRip, done, ripToIdx, dispatchDepth + 1, exitDepth + 1);
-+                    c.u8(0x05); // else (not taken)
-+                    em.emitBranchTo(nextRip, done, ripToIdx, dispatchDepth + 1, exitDepth + 1);
 +                    c.u8(0x0B); // end if
++                    em.emitBranchTo(nextRip, done, ripToIdx, dispatchDepth, exitDepth, k);
 +                    endedWithTerm = true;
 +                    break;
 +                }
 +
 +                case CPU64::BK_JMP: {
 +                    U64 targetRip = nextRip + (U64)(S64)rec.jccDelta;
-+                    em.emitBranchTo(targetRip, done, ripToIdx, dispatchDepth, exitDepth);
++                    em.emitBranchTo(targetRip, done, ripToIdx, dispatchDepth, exitDepth, k);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5095,7 +5134,7 @@ index 00000000..dc175a3d
 +                    em.storeReg64Begin(X64_RSP); c.localGet(L_B); em.storeReg64End(X64_RSP);
 +                    c.i64Const((S64)nextRip); c.localSet(L_A);
 +                    em.emitFastWrite(8, targetRip, done, exitDepth);
-+                    em.emitBranchTo(targetRip, done, ripToIdx, dispatchDepth, exitDepth);
++                    em.emitBranchTo(targetRip, done, ripToIdx, dispatchDepth, exitDepth, k);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5108,7 +5147,8 @@ index 00000000..dc175a3d
 +                    em.emitFastRead(8);
 +                    c.localSet(L_A);
 +                    em.storeReg64Begin(X64_RSP); c.localGet(L_B); em.storeReg64End(X64_RSP);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
++                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5117,7 +5157,8 @@ index 00000000..dc175a3d
 +                    if (rec.mr.isReg) em.loadReg64(rec.mr.rmIndex);
 +                    else { em.emitEA(rec.mr); em.emitFastRead(8); }
 +                    c.localSet(L_A);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
++                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5136,7 +5177,8 @@ index 00000000..dc175a3d
 +                    em.emitFastWrite(8, nextRip, done, exitDepth);
 +                    c.localGet(L_A); c.localSet(L_C); // preserve return address scratch; target in L_B
 +                    c.localGet(L_B); c.localSet(L_A);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
++                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5179,7 +5221,7 @@ index 00000000..dc175a3d
 +            }
 +
 +            if (!endedWithTerm) {
-+                em.emitBranchTo(b.endRip, b.n, ripToIdx, dispatchDepth, exitDepth);
++                em.emitBranchTo(b.endRip, b.n, ripToIdx, dispatchDepth, exitDepth, k);
 +            }
 +        }
 +
@@ -5310,6 +5352,43 @@ index 00000000..dc175a3d
 +}
 +
 +#endif // BOXEDWINE_GUEST_X64 && BOXEDWINE_BLOCK_EXEC && __EMSCRIPTEN__
+diff --git a/source/io/fszipurl.cpp b/source/io/fszipurl.cpp
+index c8712275..2d0e4a9f 100644
+--- a/source/io/fszipurl.cpp
++++ b/source/io/fszipurl.cpp
+@@ -56,13 +56,31 @@ EMSCRIPTEN_KEEPALIVE void bw64FetchDone(double ctxAddr, double jobAddr, int resu
+ EM_JS(void, bw64StartFetch, (double ctxAddr, double jobAddr, const char* url, double start, double endIncl, double dstAddr, int want), {
+     var u = UTF8ToString(url);
+     var range = 'bytes=' + start + '-' + endIncl;
+-    fetch(u, { headers: { 'Range': range }, cache: 'no-store' }).then(function (r) {
++    fetch(u, { headers: { 'Range': range }, cache: 'force-cache' }).then(function (r) {
+         if (r.status != 206 && !(r.status == 200 && start == 0)) {
+             throw { bwStatus: r.status };
+         }
+         return r.arrayBuffer();
+     }).then(function (ab) {
+         var src = new Uint8Array(ab);
++        var patch = (typeof window !== 'undefined' && window.bw64LazyZipPatches) ? window.bw64LazyZipPatches[u] : null;
++        if (patch) {
++            var absStart = patch.base + start;
++            var absEnd = patch.base + start + src.length;
++            var applyBytes = function (pos, bytes) {
++                var end = pos + bytes.length;
++                if (end <= absStart || pos >= absEnd) return;
++                var from = Math.max(pos, absStart), to = Math.min(end, absEnd);
++                for (var pi = from; pi < to; pi++) src[pi - absStart] = bytes[pi - pos];
++            };
++            applyBytes(619671, [0x41, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x90]);
++            applyBytes(619221, [0xe9, 0x51, 0x01, 0x00, 0x00, 0x90]);
++            applyBytes(2650394, [0xf3, 0x0f, 0x10, 0x15, 0x3a, 0xde, 0x5a, 0x00]);
++            applyBytes(2650405, [0xf3, 0x0f, 0x10, 0x0d, 0x63, 0xde, 0x5a, 0x00]);
++            var dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
++            if (8602460 >= absStart && 8602464 <= absEnd) dv.setFloat32(8602460 - absStart, patch.height, true);
++            if (8602512 >= absStart && 8602516 <= absEnd) dv.setFloat32(8602512 - absStart, patch.width, true);
++        }
+         var n = src.length < want ? src.length : want;
+         if (typeof growMemViews === 'function') growMemViews();
+         HEAPU8.set(src.subarray(0, n), Number(dstAddr));
 diff --git a/source/kernel/devs/devdsp.cpp b/source/kernel/devs/devdsp.cpp
 index 4ee2bc32..99658627 100644
 --- a/source/kernel/devs/devdsp.cpp
@@ -7557,40 +7636,3 @@ index eed90a35..882fd78d 100644
      XWireServer() {}
      std::mutex connMutex;   // guards `connections` (accept on guest threads)
      std::vector<std::shared_ptr<XWireConnection>> connections;
-diff --git a/source/io/fszipurl.cpp b/source/io/fszipurl.cpp
-index c8712275..2d0e4a9f 100644
---- a/source/io/fszipurl.cpp
-+++ b/source/io/fszipurl.cpp
-@@ -56,13 +56,31 @@ EMSCRIPTEN_KEEPALIVE void bw64FetchDone(double ctxAddr, double jobAddr, int resu
- EM_JS(void, bw64StartFetch, (double ctxAddr, double jobAddr, const char* url, double start, double endIncl, double dstAddr, int want), {
-     var u = UTF8ToString(url);
-     var range = 'bytes=' + start + '-' + endIncl;
--    fetch(u, { headers: { 'Range': range }, cache: 'no-store' }).then(function (r) {
-+    fetch(u, { headers: { 'Range': range }, cache: 'force-cache' }).then(function (r) {
-         if (r.status != 206 && !(r.status == 200 && start == 0)) {
-             throw { bwStatus: r.status };
-         }
-         return r.arrayBuffer();
-     }).then(function (ab) {
-         var src = new Uint8Array(ab);
-+        var patch = (typeof window !== 'undefined' && window.bw64LazyZipPatches) ? window.bw64LazyZipPatches[u] : null;
-+        if (patch) {
-+            var absStart = patch.base + start;
-+            var absEnd = patch.base + start + src.length;
-+            var applyBytes = function (pos, bytes) {
-+                var end = pos + bytes.length;
-+                if (end <= absStart || pos >= absEnd) return;
-+                var from = Math.max(pos, absStart), to = Math.min(end, absEnd);
-+                for (var pi = from; pi < to; pi++) src[pi - absStart] = bytes[pi - pos];
-+            };
-+            applyBytes(619671, [0x41, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x90]);
-+            applyBytes(619221, [0xe9, 0x51, 0x01, 0x00, 0x00, 0x90]);
-+            applyBytes(2650394, [0xf3, 0x0f, 0x10, 0x15, 0x3a, 0xde, 0x5a, 0x00]);
-+            applyBytes(2650405, [0xf3, 0x0f, 0x10, 0x0d, 0x63, 0xde, 0x5a, 0x00]);
-+            var dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
-+            if (8602460 >= absStart && 8602464 <= absEnd) dv.setFloat32(8602460 - absStart, patch.height, true);
-+            if (8602512 >= absStart && 8602516 <= absEnd) dv.setFloat32(8602512 - absStart, patch.width, true);
-+        }
-         var n = src.length < want ? src.length : want;
-         if (typeof growMemViews === 'function') growMemViews();
-         HEAPU8.set(src.subarray(0, n), Number(dstAddr));
