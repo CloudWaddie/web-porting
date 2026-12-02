@@ -1,0 +1,18 @@
+# Geometry Dash browser port status
+
+## Verified
+
+- The supplied x64 Windows build draws its original loading screen and main menu in Chromium without custom flags. Use the Boxedwine64 path in the README.
+- The framebuffer shim and Emscripten WebGL 2 shader fix are in the toolkit. A guest shader using `fwidth` failed before the change and compiled afterward.
+- The toolkit folder picker booted the supplied build from local files. The static staging command succeeded with the optional runtime.
+- Stereo audio opened in the test, with silence measured at the Web Audio destination. Gameplay, jumps, audible audio, and FPS still need verification.
+
+## In progress
+
+- A rebuilt Boxedwine64 trial routes X11 input to the mapped OpenGL drawable. The source change is in `/workspace/work/boxed64-source/source/x11wire/xwireconnection.cpp`. It has built successfully and is undergoing a browser test.
+- The user authorized dismissing the first-run terms dialog in the temporary offline test. Reaching the dialog confirms graphics but does not confirm input.
+- The Geometry Dash library is intended for `CloudWaddie/private-games` with `games.cloudwaddie.com`, after gameplay is confirmed. The repository is private and Pages is disabled. GitHub's Pages API denied the current integration access. Access-controlled GitHub Pages requires an Enterprise Cloud organization, so the personal repo's privacy does not protect deployed binaries.
+
+## Resume locally
+
+The public repo contains source, patches, and setup instructions. The supplied game package and its dependencies are local under `/workspace/work/geometry-dash-with-crt`. The Chromium test driver is `/workspace/work/boxed64-play-input.cjs`, with output in `/workspace/work/geometry-input-fix.log`. Use one game browser at a time to avoid exhausting the Cloud VM's memory. Start the toolkit with a static server on port 3000 if needed. If the input fix succeeds, verify actual level entry, a keyboard and mouse jump, audible game samples, and active-play frame rate. Keep the game files out of the public toolkit repo.
