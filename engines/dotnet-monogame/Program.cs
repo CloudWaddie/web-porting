@@ -14,6 +14,8 @@ public static partial class MonoGameWasmHost
     private static MethodInfo? _runOneFrame;
     private static MethodInfo? _sdlRunLoop;
     private static object? _platform;
+    private static object? _openAlManager;
+    private static MethodInfo? _openAlUpdate;
     private static Assembly? _entryAsm;
     private static bool _initialized;
 
@@ -188,7 +190,9 @@ public static partial class MonoGameWasmHost
                     pmField?.SetValue(mgr, new object());
                     var instFieldAl = alMgrType.GetField("instance", BindingFlags.NonPublic | BindingFlags.Static);
                     instFieldAl?.SetValue(null, mgr);
-                    Console.WriteLine("[Host] Configured single-threaded OpenALSoundEffectInstanceManager");
+                    _openAlManager = mgr;
+                    _openAlUpdate = alMgrType.GetMethod("Update", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    Console.WriteLine($"[Host] Configured single-threaded OpenALSoundEffectInstanceManager (update={_openAlUpdate != null})");
                 }
             }
 
@@ -346,6 +350,11 @@ public static partial class MonoGameWasmHost
         {
             _sdlRunLoop?.Invoke(_platform, null);
             _runOneFrame?.Invoke(_game, null);
+            // MonoGame normally pumps queued OpenAL buffers on a background
+            // thread. WASM cannot spawn that thread, so the constructor is
+            // patched out above and the same queue update is driven manually
+            // once per game frame here.
+            _openAlUpdate?.Invoke(_openAlManager, null);
         }
         catch (Exception ex)
         {
