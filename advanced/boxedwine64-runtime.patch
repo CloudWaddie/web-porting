@@ -394,7 +394,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..69ba6c5a 100644
+index f8d6017f..3fb4c387 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -1027,12 +1027,12 @@ index f8d6017f..69ba6c5a 100644
          // AND advanced r, so only count when the last record isn't a Jcc)
 -        if (b.n == 0 || recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8) g_bsEndOp[endOp]++;
 +        if (b.n == 0 || (recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8)) g_bsEndOp[endOp]++;
-+    }
-+    if (b.n == 0) {
-+        return false;
      }
 -    if (b.n < 2) {
 -        return false;                               // not worth a block
++    if (b.n == 0) {
++        return false;
++    }
 +    // Backward dead-flag elimination: if an ALU op's flags are guaranteed to be
 +    // completely overwritten by a later op in the same block before any reader,
 +    // mark noFlags=1 to skip flag computation at execution time.
@@ -1997,7 +1997,7 @@ index f8d6017f..69ba6c5a 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9309,191 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9309,183 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2146,6 +2146,7 @@ index f8d6017f..69ba6c5a 100644
 +                bp->jitFn = nullptr;
 +                bp->jitState = 0;
 +                bp->execCount = 0;
++                bp->lastExecInsn = 0;
 +                bp->jitContainerSlot = 0;
 +                bp->jitContainerPc = 0;
 +            }
@@ -2179,17 +2180,8 @@ index f8d6017f..69ba6c5a 100644
 +            prev = bp;
 +        } else {
 +            n = execBlock(*bp);
-+            if (bp->jitState == 0) {
-+                U64 now = instructionCount;
-+                // Hotness is a rate, not a lifetime count. Wine/loader code
-+                // executes thousands of cold blocks a few dozen times during
-+                // boot; compiling all of them costs far more Wasm compilation
-+                // time than they save. Reset the counter when hits are sparse,
-+                // while genuinely hot loops still compile after 32 quick hits.
-+                if (!bp->execCount || now - bp->lastExecInsn > 500000) bp->execCount = 1;
-+                else if (bp->execCount < 0xFFFF) bp->execCount++;
-+                bp->lastExecInsn = now;
-+                if (bp->execCount >= 32) compileBlockToWasm(*bp);
++            if (bp->jitState == 0 && ++bp->execCount >= 0xFFFFFF) {
++                compileBlockToWasm(*bp);
 +            }
 +            prev = bp;
 +        }
@@ -2210,10 +2202,10 @@ index f8d6017f..69ba6c5a 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..a4b1cfda
+index 00000000..fb537f7d
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3138 @@
+@@ -0,0 +1,3134 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2472,8 +2464,7 @@ index 00000000..a4b1cfda
 +                // A trace exit target that is already decoded is by definition on a
 +                // hot path. Don't wait for 32 independent entry executions before
 +                // compiling it; one more interpreter execution will now compile it.
-+                if (bw.jitState == 0 && bw.execCount < 31) { bw.execCount = 31; bw.lastExecInsn = cpu->instructionCount; }
-+            }
++              }
 +        }
 +        g_jitChainMiss.fetch_add(1, std::memory_order_relaxed);
 +        return 0;
@@ -5147,8 +5138,7 @@ index 00000000..a4b1cfda
 +                    em.emitFastRead(8);
 +                    c.localSet(L_A);
 +                    em.storeReg64Begin(X64_RSP); c.localGet(L_B); em.storeReg64End(X64_RSP);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
-+                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5157,8 +5147,7 @@ index 00000000..a4b1cfda
 +                    if (rec.mr.isReg) em.loadReg64(rec.mr.rmIndex);
 +                    else { em.emitEA(rec.mr); em.emitFastRead(8); }
 +                    c.localSet(L_A);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
-+                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -5177,8 +5166,7 @@ index 00000000..a4b1cfda
 +                    em.emitFastWrite(8, nextRip, done, exitDepth);
 +                    c.localGet(L_A); c.localSet(L_C); // preserve return address scratch; target in L_B
 +                    c.localGet(L_B); c.localSet(L_A);
-+                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth,
-+                                           k + 1 < blocks.size() ? blocks[k + 1]->startRip : 0);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
