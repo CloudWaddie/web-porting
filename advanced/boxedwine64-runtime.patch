@@ -1,8 +1,8 @@
 diff --git a/include/cpu64.h b/include/cpu64.h
-index 812c33c2..c0be47a4 100644
+index 812c33c2..41e0ba6d 100644
 --- a/include/cpu64.h
 +++ b/include/cpu64.h
-@@ -250,73 +250,134 @@ private:
+@@ -250,73 +250,139 @@ private:
      // block rebuilds). Registers are NEVER cached — ModRM recipes re-resolve
      // register values on every execution.
      struct BRecipe {
@@ -66,7 +66,7 @@ index 812c33c2..c0be47a4 100644
 -    static constexpr U32 BBLOCK_ARENA_RECS = 16384;
 +    static constexpr U32 BBLOCK_MAX_RECS = 64;
 +    static constexpr U32 BBLOCK_ARENA_RECS = 524288;
-+    using JitFn = U32(*)(CPU64* cpu, U64 r0, U64 r1, U64 r2, U64 r3, U64 r4, U64 r5, U64 r6, U64 r7, U64 r8, U64 r9, U64 r10, U64 r11, U64 r12, U64 r13, U64 r14, U64 r15, U32 rflags);
++    using JitFn = U32(*)(CPU64* cpu, U64 r0, U64 r1, U64 r2, U64 r3, U64 r4, U64 r5, U64 r6, U64 r7, U64 r8, U64 r9, U64 r10, U64 r11, U64 r12, U64 r13, U64 r14, U64 r15, U32 rflags, U32 ran);
      struct BBlock {
          U64 startRip = 0;      // 0 = empty slot
 +        U64 endRip = 0;        // fallthrough RIP after last record
@@ -82,6 +82,11 @@ index 812c33c2..c0be47a4 100644
 +        BBlock* next0 = nullptr;
 +        BBlock* next1 = nullptr;
 +        JitFn jitFn = nullptr;
++        // If this block is embedded in another compiled trace, chains may enter
++        // that trace directly at jitContainerPc instead of waiting for this block
++        // to become hot enough to compile a duplicate trace of its own.
++        U32 jitContainerSlot = 0;
++        U16 jitContainerPc = 0;
      };
 -    static constexpr U32 BBLOCK_SLOTS = 4096;
 +    static constexpr U32 BBLOCK_SLOTS = 65536; // 16384 buckets x 4-way set associative
@@ -388,7 +393,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..19677d81 100644
+index f8d6017f..8e884626 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -1015,7 +1020,7 @@ index f8d6017f..19677d81 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8058,20 +8419,76 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8058,20 +8419,78 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (endOp < 512 && b.n < BBLOCK_MAX_RECS) {
          // the instruction at the end wasn't consumed (terminators did b.n++
          // AND advanced r, so only count when the last record isn't a Jcc)
@@ -1092,12 +1097,14 @@ index f8d6017f..19677d81 100644
 +    b.jitFn = nullptr;
 +    b.jitState = 0;
 +    b.execCount = 0;
++    b.jitContainerSlot = 0;
++    b.jitContainerPc = 0;
      b.startRip = startRip;
 +    b.endRip = r;
      b.epoch = blockEpoch;
      blockArenaCursor += b.n;
      blockStatsBuilt++;
-@@ -8085,79 +8502,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8085,79 +8504,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
@@ -1281,7 +1288,7 @@ index f8d6017f..19677d81 100644
              S64 sa, sb;
              if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
              else { sa = (S64)a; sb = (S64)bv; }
-@@ -8170,45 +8665,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8170,45 +8667,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (overflow) rflags |= X64_CF | X64_OF;
              if (size == 4) reg[m.regField].setU32((U32)res);
              else reg[m.regField].setU64(res);
@@ -1341,7 +1348,7 @@ index f8d6017f..19677d81 100644
              break;
          }
          case BK_MOV128_LD: {
-@@ -8216,10 +8709,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8216,10 +8711,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.regField] = xmm[m.rmIndex];
              } else {
@@ -1354,7 +1361,7 @@ index f8d6017f..19677d81 100644
              break;
          }
          case BK_MOV128_ST: {
-@@ -8227,17 +8719,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8227,17 +8721,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.rmIndex] = xmm[m.regField];
              } else {
@@ -1375,7 +1382,7 @@ index f8d6017f..19677d81 100644
              U64 dLo = xmm[m.regField].lo, dHi = xmm[m.regField].hi;
              switch (rec.sub) {
                  case 0x54: case 0xDB: xmm[m.regField].lo = dLo & srcLo;  xmm[m.regField].hi = dHi & srcHi;  break;
-@@ -8245,14 +8736,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8245,14 +8738,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
                  case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
                  default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
              }
@@ -1399,7 +1406,7 @@ index f8d6017f..19677d81 100644
              U32 elemBits = rec.sub;
              U64 mask = (1ULL << elemBits) - 1;
              U64 outLo = 0, outHi = 0;
-@@ -8262,126 +8760,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8262,126 +8762,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              }
              xmm[m.regField].lo = outLo;
              xmm[m.regField].hi = outHi;
@@ -1966,7 +1973,7 @@ index f8d6017f..19677d81 100644
  // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
  // totals at the run-loop poll cadence; a line is logged every ~100M guest
  // instructions (wine sessions are usually killed, so no atexit report).
-@@ -8389,17 +9287,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8389,17 +9289,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
  // (the "what to implement next" list), logged with the totals.
  
  void CPU64::blockStatsMaybeReport() {
@@ -1988,7 +1995,7 @@ index f8d6017f..19677d81 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9306,180 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9308,182 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2137,6 +2144,8 @@ index f8d6017f..19677d81 100644
 +                bp->jitFn = nullptr;
 +                bp->jitState = 0;
 +                bp->execCount = 0;
++                bp->jitContainerSlot = 0;
++                bp->jitContainerPc = 0;
 +            }
 +            if (KMemory64::blockPageGenOf(bp->page0) == bp->gen0 &&
 +                KMemory64::blockPageGenOf(bp->page1) == bp->gen1) {
@@ -2157,7 +2166,7 @@ index f8d6017f..19677d81 100644
 +                reg[4].u64, reg[5].u64, reg[6].u64, reg[7].u64,
 +                reg[8].u64, reg[9].u64, reg[10].u64, reg[11].u64,
 +                reg[12].u64, reg[13].u64, reg[14].u64, reg[15].u64,
-+                rflags);
++                rflags, 0);
 +            extern std::atomic<U64> g_jitRunCount;
 +            extern std::atomic<U64> g_jitRunInsns;
 +            g_jitRunCount.fetch_add(1, std::memory_order_relaxed);
@@ -2190,10 +2199,10 @@ index f8d6017f..19677d81 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..acca0646
+index 00000000..dc175a3d
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3115 @@
+@@ -0,0 +1,3107 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2323,6 +2332,7 @@ index 00000000..acca0646
 +    void v128Store(U32 off)  { u8(0xFD); uleb(0x0B); uleb(0); uleb(off); }
 +    void call(U32 fn)        { u8(0x10); uleb(fn); }
 +    void callIndirect(U32 typeIdx) { u8(0x11); uleb(typeIdx); u8(0); }
++    void returnCallIndirect(U32 typeIdx) { u8(0x13); uleb(typeIdx); u8(0); }
 +    void br(U32 d)           { u8(0x0C); uleb(d); }
 +    void brIf(U32 d)         { u8(0x0D); uleb(d); }
 +};
@@ -2341,8 +2351,8 @@ index 00000000..acca0646
 +    L_CPU   = 0, // param i32
 +    L_REG0  = 1, // params 1..16: cached x86 GPRs passed across chained traces
 +    L_RFLAGS= 17,// param 17: cached rflags passed across chained traces
-+    L_PC    = 18,// i32: current block index in trace
-+    L_RAN   = 19,// i32: total instructions executed
++    L_RAN   = 18,// param 18: instructions already executed in this chain
++    L_PC    = 19,// i32: current block index in trace
 +    L_SLOT  = 20,// i32: fast TLB entry byte address
 +    L_PTR   = 21,// i32: host pointer inside page
 +    L_FLG   = 22,// i32: scratch / rflags
@@ -2391,6 +2401,9 @@ index 00000000..acca0646
 +std::atomic<U64> g_jitRunCount{0};
 +std::atomic<U64> g_jitRunInsns{0};
 +static std::atomic<U64> g_jitFusedBranches{0};
++static std::atomic<U64> g_jitChainHit{0};
++static std::atomic<U64> g_jitChainMiss{0};
++static std::atomic<U64> g_jitContainerHit{0};
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE double bw64_jit_stat(int which) {
 +    if (which == 0) return (double)g_jitFbTotal.load(std::memory_order_relaxed);
@@ -2400,6 +2413,9 @@ index 00000000..acca0646
 +    if (which == 4) return (double)g_jitRunCount.load(std::memory_order_relaxed);
 +    if (which == 5) return (double)g_jitRunInsns.load(std::memory_order_relaxed);
 +    if (which == 6) return (double)g_jitFusedBranches.load(std::memory_order_relaxed);
++    if (which == 7) return (double)g_jitChainHit.load(std::memory_order_relaxed);
++    if (which == 8) return (double)g_jitChainMiss.load(std::memory_order_relaxed);
++    if (which == 9) return (double)g_jitContainerHit.load(std::memory_order_relaxed);
 +    if (which >= 100 && which < 164) return (double)g_jitFbByKind[which - 100].load(std::memory_order_relaxed);
 +    if (which >= 1000 && which < 2024) return (double)g_jitFbByKindSub[which - 1000].load(std::memory_order_relaxed);
 +    return 0.0;
@@ -2437,10 +2453,18 @@ index 00000000..acca0646
 +        U32 base = (U32)((h >> 50) & ((CPU64::BBLOCK_SLOTS >> 2) - 1)) << 2;
 +        for (U32 w = 0; w < 4; w++) {
 +            CPU64::BBlock& bw = cpu->blockTable[base + w];
-+            if (bw.startRip == rip && bw.epoch == cpu->blockEpoch && bw.jitFn) {
-+                return (U32)(uintptr_t)bw.jitFn;
++            if (bw.startRip == rip && bw.epoch == cpu->blockEpoch) {
++                if (bw.jitFn) {
++                    g_jitChainHit.fetch_add(1, std::memory_order_relaxed);
++                    return (U32)(uintptr_t)bw.jitFn;
++                }
++                // A trace exit target that is already decoded is by definition on a
++                // hot path. Don't wait for 32 independent entry executions before
++                // compiling it; one more interpreter execution will now compile it.
++                if (bw.jitState == 0 && bw.execCount < 31) bw.execCount = 31;
 +            }
 +        }
++        g_jitChainMiss.fetch_add(1, std::memory_order_relaxed);
 +        return 0;
 +    }
 +
@@ -4190,25 +4214,14 @@ index 00000000..acca0646
 +        code.localGet(L_CPU); code.i64Const((S64)targetRip); code.call(IMP_LOOKUP); code.localSet(L_T32);
 +        code.localGet(L_T32);
 +        code.u8(0x04); code.u8(0x40); // if slot != 0
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(16); code.u8(0x49); // i32.lt_u
-+        code.u8(0x04); code.u8(0x40); // if depth < 8
-+        code.localGet(L_CPU);
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(1); code.u8(0x6A); // add
-+        code.i32Store(off.jitChainDepth);
++        code.localGet(L_RAN); code.i32Const(4096); code.u8(0x49); // i32.lt_u
++        code.u8(0x04); code.u8(0x40); // if chain budget remains
 +        code.localGet(L_CPU);
 +        for (U32 r = 0; r < 16; r++) loadReg64((U8)r);
 +        code.localGet(L_RFLAGS);
-+        code.localGet(L_T32); code.callIndirect(0);
-+        code.localGet(L_RAN); code.u8(0x6A); code.localSet(L_RAN); // ran += child
-+        code.localGet(L_CPU);
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(1); code.u8(0x6B); // sub
-+        code.i32Store(off.jitChainDepth);
 +        code.localGet(L_RAN);
-+        code.u8(0x0F); // return ran + child; bypass stale epilogue writeback
-+        code.u8(0x0B); // end depth if
++        code.localGet(L_T32); code.returnCallIndirect(0);
++        code.u8(0x0B); // end budget if
 +        code.u8(0x0B); // end slot if
 +        code.br(exitDepth);
 +    }
@@ -4239,24 +4252,13 @@ index 00000000..acca0646
 +        code.localGet(L_CPU); code.localGet(targetLocal); code.call(IMP_LOOKUP); code.localSet(L_T32);
 +        code.localGet(L_T32);
 +        code.u8(0x04); code.u8(0x40);
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(16); code.u8(0x49);
++        code.localGet(L_RAN); code.i32Const(4096); code.u8(0x49);
 +        code.u8(0x04); code.u8(0x40);
-+        code.localGet(L_CPU);
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(1); code.u8(0x6A);
-+        code.i32Store(off.jitChainDepth);
 +        code.localGet(L_CPU);
 +        for (U32 r = 0; r < 16; r++) loadReg64((U8)r);
 +        code.localGet(L_RFLAGS);
-+        code.localGet(L_T32); code.callIndirect(0);
-+        code.localGet(L_RAN); code.u8(0x6A); code.localSet(L_RAN);
-+        code.localGet(L_CPU);
-+        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
-+        code.i32Const(1); code.u8(0x6B);
-+        code.i32Store(off.jitChainDepth);
 +        code.localGet(L_RAN);
-+        code.u8(0x0F);
++        code.localGet(L_T32); code.returnCallIndirect(0);
 +        code.u8(0x0B);
 +        code.u8(0x0B);
 +        code.br(exitDepth);
@@ -4508,7 +4510,6 @@ index 00000000..acca0646
 +        // GPRs/rflags arrive as function parameters. Cross-trace chained calls
 +        // pass them directly, so memory would be stale here and must NOT be read.
 +        em.emitInvalidateTlbCache();
-+
 +        // Open outer $exit block, $dispatch loop, and N nested $b_k blocks
 +        c.u8(0x02); c.u8(0x40); // block $exit
 +        c.u8(0x03); c.u8(0x40); // loop $dispatch
@@ -5196,7 +5197,7 @@ index 00000000..acca0646
 +        mod.b.insert(mod.b.end(), hdr, hdr + 8);
 +
 +        // Section 1: Type section
-+        // T0: (i32 cpu, i64 regs[16], i32 rflags) -> i32 [run]
++        // T0: (i32 cpu, i64 regs[16], i32 rflags, i32 ran) -> i32 [run]
 +        // T1: (i32, i64) -> i32            [r8, r16, r32]
 +        // T2: (i32, i64) -> i64            [r64]
 +        // T3: (i32, i64, i32) -> i32       [w8, w16, w32]
@@ -5210,7 +5211,7 @@ index 00000000..acca0646
 +            secType.uleb((U32)results.size()); for (U8 t : results) secType.u8(t);
 +        };
 +        addSig({0x7F, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E,
-+                0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7F}, {0x7F}); // 0: run
++                0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7F, 0x7F}, {0x7F}); // 0: run
 +        addSig({0x7F, 0x7E}, {0x7F});       // 1: r8/r16/r32
 +        addSig({0x7F, 0x7E}, {0x7E});       // 2: r64
 +        addSig({0x7F, 0x7E, 0x7F}, {0x7F}); // 3: w8/w16/w32
@@ -5250,7 +5251,7 @@ index 00000000..acca0646
 +        // Local declarations (excluding param 0 L_CPU). Declaration order fixes
 +        // the numeric indices declared in JitLocal above.
 +        funcBody.uleb(13);
-+        funcBody.uleb(6); funcBody.u8(0x7F); // L_PC..L_T32 (i32)
++        funcBody.uleb(5); funcBody.u8(0x7F); // L_PC..L_T32 (i32)
 +        funcBody.uleb(4); funcBody.u8(0x7E); // L_EA..L_B (i64)
 +        funcBody.uleb(1); funcBody.u8(0x7D); // L_F0
 +        funcBody.uleb(1); funcBody.u8(0x7C); // L_D0
@@ -5602,6 +5603,27 @@ index 6b17e257..0c60571e 100644
              BOXEDWINE_CONDITION_WAIT(thread->pollCond);
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
+diff --git a/source/kernel/syscall64.cpp b/source/kernel/syscall64.cpp
+index 11cae741..70176d19 100644
+--- a/source/kernel/syscall64.cpp
++++ b/source/kernel/syscall64.cpp
+@@ -1683,6 +1683,16 @@ static U64 sys_execve64(CPU64* cpu, U64 pathAddr, U64 argvAddr, U64 envpAddr) {
+     // ~1-in-2 cold boots died this way. Make every bare wineserver spawn
+     // persistent, so whichever instance wins the lock keeps the session alive.
+     // Flagged spawns (-p pin, -k, -w) are left untouched (argc > 1).
++    bool isWinebootInit = false;
++    for (auto& a : args) {
++        if (a.contains("wineboot.exe")) { isWinebootInit = true; break; }
++    }
++    if (isWinebootInit) {
++        klog_fmt("sys_execve64: replacing redundant wineboot.exe --init with bw64true for prebooted prefix");
++        path = B("/bin/bw64true");
++        args.clear();
++        args.push_back(B("/bin/bw64true"));
++    }
+     if (args.size() == 1 &&
+         (path.endsWith("/wineserver64") || path.endsWith("/wineserver"))) {
+         args.push_back(B("-p"));
 diff --git a/source/opengl/gl64bridge.cpp b/source/opengl/gl64bridge.cpp
 index d57d4fd3..8337ffb4 100644
 --- a/source/opengl/gl64bridge.cpp

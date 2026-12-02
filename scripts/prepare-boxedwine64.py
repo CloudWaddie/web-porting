@@ -44,8 +44,11 @@ def trim_prefix_archive(path):
 
 
 def digest(path):
+    h = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def copy_patched(source, patch, workspace, relative):
@@ -84,10 +87,17 @@ def main():
             "-march=x86-64", "-mno-avx", "-mno-avx2",
             "-nostdlib", "-ffreestanding", "-Wl,-soname,libGL.so.1", "-o", library, guest_shim,
         ], check=True)
+        true_source = stage / "bw64true.c"
+        true_source.write_text("int main(void) { return 0; }\n")
+        true_binary = stage / "bw64true"
+        subprocess.run([
+            "x86_64-linux-gnu-gcc", "-static", "-Os", "-s", "-o", true_binary, true_source,
+        ], check=True)
         overlay = stage / "toolkit-gl-shim.zip"
-        with ZipFile(overlay, "w", compression=ZIP_DEFLATED) as archive:
+        with ZipFile(overlay, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
             for base in ("lib", "usr/lib"):
                 archive.write(library, base + "/x86_64-linux-gnu/libGL.so.1")
+            archive.write(true_binary, "bin/bw64true")
         manifest = overlay.with_suffix(".zip.manifest.json")
         manifest.write_text(json.dumps({"totalBytes": overlay.stat().st_size, "parts": [overlay.name]}))
 
