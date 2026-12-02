@@ -87,6 +87,7 @@ export async function bootMonoGame({
   gameType,
   cacheName = 'dotnet-monogame-v1',
   onStatus,
+  onFps,
 }) {
   const setStatus = (msg) => {
     if (statusEl) statusEl.textContent = msg;
@@ -203,8 +204,10 @@ export async function bootMonoGame({
     host.TickFrame();
     frames++;
     const now = performance.now();
-    if (now - last >= 2000) {
-      console.log(`[main.js] FPS: ${(frames * 1000 / (now - last)).toFixed(1)}`);
+    if (now - last >= 1000) {
+      const fps = frames * 1000 / (now - last);
+      console.log(`[main.js] FPS: ${fps.toFixed(1)}`);
+      if (onFps) onFps(fps);
       frames = 0;
       last = now;
     }
