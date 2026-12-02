@@ -7557,3 +7557,40 @@ index eed90a35..882fd78d 100644
      XWireServer() {}
      std::mutex connMutex;   // guards `connections` (accept on guest threads)
      std::vector<std::shared_ptr<XWireConnection>> connections;
+diff --git a/source/io/fszipurl.cpp b/source/io/fszipurl.cpp
+index c8712275..2d0e4a9f 100644
+--- a/source/io/fszipurl.cpp
++++ b/source/io/fszipurl.cpp
+@@ -56,13 +56,31 @@ EMSCRIPTEN_KEEPALIVE void bw64FetchDone(double ctxAddr, double jobAddr, int resu
+ EM_JS(void, bw64StartFetch, (double ctxAddr, double jobAddr, const char* url, double start, double endIncl, double dstAddr, int want), {
+     var u = UTF8ToString(url);
+     var range = 'bytes=' + start + '-' + endIncl;
+-    fetch(u, { headers: { 'Range': range }, cache: 'no-store' }).then(function (r) {
++    fetch(u, { headers: { 'Range': range }, cache: 'force-cache' }).then(function (r) {
+         if (r.status != 206 && !(r.status == 200 && start == 0)) {
+             throw { bwStatus: r.status };
+         }
+         return r.arrayBuffer();
+     }).then(function (ab) {
+         var src = new Uint8Array(ab);
++        var patch = (typeof window !== 'undefined' && window.bw64LazyZipPatches) ? window.bw64LazyZipPatches[u] : null;
++        if (patch) {
++            var absStart = patch.base + start;
++            var absEnd = patch.base + start + src.length;
++            var applyBytes = function (pos, bytes) {
++                var end = pos + bytes.length;
++                if (end <= absStart || pos >= absEnd) return;
++                var from = Math.max(pos, absStart), to = Math.min(end, absEnd);
++                for (var pi = from; pi < to; pi++) src[pi - absStart] = bytes[pi - pos];
++            };
++            applyBytes(619671, [0x41, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x90]);
++            applyBytes(619221, [0xe9, 0x51, 0x01, 0x00, 0x00, 0x90]);
++            applyBytes(2650394, [0xf3, 0x0f, 0x10, 0x15, 0x3a, 0xde, 0x5a, 0x00]);
++            applyBytes(2650405, [0xf3, 0x0f, 0x10, 0x0d, 0x63, 0xde, 0x5a, 0x00]);
++            var dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
++            if (8602460 >= absStart && 8602464 <= absEnd) dv.setFloat32(8602460 - absStart, patch.height, true);
++            if (8602512 >= absStart && 8602516 <= absEnd) dv.setFloat32(8602512 - absStart, patch.width, true);
++        }
+         var n = src.length < want ? src.length : want;
+         if (typeof growMemViews === 'function') growMemViews();
+         HEAPU8.set(src.subarray(0, n), Number(dstAddr));
