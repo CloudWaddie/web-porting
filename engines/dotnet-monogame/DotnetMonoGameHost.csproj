@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <WasmBuildNative>true</WasmBuildNative>
+    <WasmMainJSPath>main.js</WasmMainJSPath>
+    <RunAOTCompilation>false</RunAOTCompilation>
+    <PublishTrimmed>false</PublishTrimmed>
+    <WasmEnableSIMD>true</WasmEnableSIMD>
+    <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
+    <EmccMaximumHeapSize>2147483648</EmccMaximumHeapSize>
+    <EmccExtraCFlags>-sUSE_SDL=2 -O2</EmccExtraCFlags>
+    <EmccExtraLDFlags>-sUSE_SDL=2 -lopenal -lidbfs.js -sFULL_ES3=1 -sMAX_WEBGL_VERSION=2 -sMIN_WEBGL_VERSION=2 -sALLOW_TABLE_GROWTH=1</EmccExtraLDFlags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <NativeFileReference Include="native/monogame_wasm_shim.c" />
+    <NativeFileReference Include="native/lz4_mini.c" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="2.88.8" />
+    <PackageReference Include="SkiaSharp.NativeAssets.WebAssembly" Version="2.88.8" />
+  </ItemGroup>
+
+  <Target Name="AddMonoGamePInvokeModules" BeforeTargets="_GenerateManagedToNative">
+    <ItemGroup>
+      <_WasmPInvokeModules Include="libdl.so.2" />
+      <_WasmPInvokeModules Include="libc" />
+      <_WasmPInvokeModules Include="liblwjgl_lz4" />
+      <_WasmPInvokeModules Include="SDL2.dll" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="UnfreezeEmCache" BeforeTargets="_WasmCompileNativeFiles;_WasmLinkDotNet">
+    <ItemGroup>
+      <EmscriptenEnvVars Remove="EM_FROZEN_CACHE=True" />
+      <EmscriptenEnvVars Include="EM_FROZEN_CACHE=0" />
+    </ItemGroup>
+  </Target>
+</Project>
