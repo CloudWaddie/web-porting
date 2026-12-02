@@ -1,8 +1,8 @@
 diff --git a/include/cpu64.h b/include/cpu64.h
-index 812c33c2..46271669 100644
+index 812c33c2..c0be47a4 100644
 --- a/include/cpu64.h
 +++ b/include/cpu64.h
-@@ -250,73 +250,133 @@ private:
+@@ -250,73 +250,134 @@ private:
      // block rebuilds). Registers are NEVER cached — ModRM recipes re-resolve
      // register values on every execution.
      struct BRecipe {
@@ -66,7 +66,7 @@ index 812c33c2..46271669 100644
 -    static constexpr U32 BBLOCK_ARENA_RECS = 16384;
 +    static constexpr U32 BBLOCK_MAX_RECS = 64;
 +    static constexpr U32 BBLOCK_ARENA_RECS = 524288;
-+    using JitFn = U32(*)(CPU64* cpu);
++    using JitFn = U32(*)(CPU64* cpu, U64 r0, U64 r1, U64 r2, U64 r3, U64 r4, U64 r5, U64 r6, U64 r7, U64 r8, U64 r9, U64 r10, U64 r11, U64 r12, U64 r13, U64 r14, U64 r15, U32 rflags);
      struct BBlock {
          U64 startRip = 0;      // 0 = empty slot
 +        U64 endRip = 0;        // fallthrough RIP after last record
@@ -99,6 +99,7 @@ index 812c33c2..46271669 100644
 +    U32 jitSlotPool[JIT_MAX_TRACES] = {};
 +    U32 jitSlotAllocated = 0;
 +    U32 jitSlotCursor = 0;
++    U32 jitChainDepth = 0;
      void blockStatsMaybeReport();
  public:
      // --x64-blockfuzz: differential test of the block executor against the
@@ -329,16 +330,42 @@ index 70acdd23..1878f8f1 100644
  #else
  	size = std::clamp(size, (U32)512, (U32)16384);
  #endif
+diff --git a/project/emscripten/envbridge-post.js b/project/emscripten/envbridge-post.js
+new file mode 100644
+index 00000000..7975c21f
+--- /dev/null
++++ b/project/emscripten/envbridge-post.js
+@@ -0,0 +1,2 @@
++// Copy launcher-provided Module.ENV into Emscripten's internal host environment.
++for (var bw64EnvKey in (Module["ENV"] || {})) ENV[bw64EnvKey] = Module["ENV"][bw64EnvKey];
 diff --git a/project/emscripten/makefile b/project/emscripten/makefile
-index 76726bab..857bac9c 100644
+index 76726bab..51f1ef35 100644
 --- a/project/emscripten/makefile
 +++ b/project/emscripten/makefile
+@@ -17,7 +17,7 @@ test: export EXTRA_LD_FLAGS := --emrun
+ multiThreaded: export EXTRA_CPP_FLAGS := -DBOXEDWINE_MULTI_THREADED -pthread -DNDEBUG
+ multiThreaded: export BUILD_DIR := Build/MultiThreaded
+ multiThreaded: export SHELL_FILE := shell.html
+-multiThreaded: export EXTRA_LD_FLAGS := -pthread -sPTHREAD_POOL_SIZE=32 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=0 --js-library=boxedwine-multithreaded-audio.js
++multiThreaded: export EXTRA_LD_FLAGS := -pthread -sPTHREAD_POOL_SIZE=32 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=0 --js-library=boxedwine-multithreaded-audio.js --post-js=envbridge-post.js
+ multiThreaded: export ASSET_FILES := boxedwine.css boxedwine-shell.js $(ZIP_ASSET_FILES)
+ 
+ # 64-bit guest core, headless, for Node. Builds the BOXEDWINE_GUEST_X64 sources
+@@ -80,7 +80,7 @@ wasm64-selftest-mem64: export EXTRA_LD_FLAGS := -sMEMORY64=1 -sENVIRONMENT=node
+ # 32-bit glfunctions_ext* marshaling (unused by the 64-bit gl64 bridge).
+ # BOXEDWINE_BLOCK_EXEC(+_CACHE_INFRA): CPU64 decoded-block executor, default ON
+ # since M19 (blockfuzz-verified against the interpreter; see cpu64.cpp).
+-wasm64-mt: export EXTRA_CPP_FLAGS := -DBOXEDWINE_GUEST_X64=1 -DBOXEDWINE_MULTI_THREADED -DBOXEDWINE_OPENGL '-DGLH=<SDL_opengl.h>' -DDISABLE_GL_EXTENSIONS -DBOXEDWINE_BLOCK_EXEC=1 -DBOXEDWINE_BLOCK_CACHE_INFRA=1 -pthread -DNDEBUG
++wasm64-mt: export EXTRA_CPP_FLAGS := -DBOXEDWINE_GUEST_X64=1 -DBOXEDWINE_MULTI_THREADED -DBOXEDWINE_OPENGL '-DGLH=<SDL_opengl.h>' -DDISABLE_GL_EXTENSIONS -DBOXEDWINE_BLOCK_EXEC=1 -DBOXEDWINE_BLOCK_CACHE_INFRA=1 -DBOXEDWINE_WASM_JIT=1 -pthread -DNDEBUG
+ wasm64-mt: export BUILD_DIR := Build/Wasm64Mt
+ wasm64-mt: export SHELL_FILE := shell.html
+ wasm64-mt: export TARGET_EXEC := boxedwine64.html
 @@ -121,7 +121,7 @@ wasm64-mt: export TARGET_EXEC := boxedwine64.html
  # adds them to EXPORTED_FUNCTIONS (merged with the pthread/PROXY_TO_PTHREAD feature
  # exports), so they're reachable from ccall without an explicit -sEXPORTED_FUNCTIONS
  # list (which would otherwise have to re-enumerate the feature exports too).
 -wasm64-mt: export EXTRA_LD_FLAGS := -pthread -sFETCH=1 -sPTHREAD_POOL_SIZE=32 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=\#gl64canvas -sOFFSCREEN_FRAMEBUFFER=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 -sLEGACY_GL_EMULATION=1 -sMAX_WEBGL_VERSION=2 -sASSERTIONS=0 --js-library=boxedwine-multithreaded-audio.js
-+wasm64-mt: export EXTRA_LD_FLAGS := -pthread -sFETCH=1 -sPTHREAD_POOL_SIZE=32 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=\#gl64canvas -sOFFSCREEN_FRAMEBUFFER=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 -sALLOW_TABLE_GROWTH=1 -sLEGACY_GL_EMULATION=1 -sMAX_WEBGL_VERSION=2 -sASSERTIONS=0 --js-library=boxedwine-multithreaded-audio.js
++wasm64-mt: export EXTRA_LD_FLAGS := -pthread -sFETCH=1 -sPTHREAD_POOL_SIZE=32 -sPROXY_TO_PTHREAD=1 -sOFFSCREENCANVAS_SUPPORT=1 -sOFFSCREENCANVASES_TO_PTHREAD=\#gl64canvas -sOFFSCREEN_FRAMEBUFFER=1 -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4294967296 -sALLOW_TABLE_GROWTH=1 -sLEGACY_GL_EMULATION=1 -sMAX_WEBGL_VERSION=2 -sASSERTIONS=0 --js-library=boxedwine-multithreaded-audio.js --post-js=envbridge-post.js
  wasm64-mt: export ASSET_FILES := boxedwine.css boxedwine-shell.js wine64.html wine64-launcher.js coi-serviceworker.js $(ZIP_ASSET_FILES)
  
  cpus := $(shell getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
@@ -361,7 +388,7 @@ index 76726bab..857bac9c 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..00f9e66b 100644
+index f8d6017f..19677d81 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -1961,7 +1988,7 @@ index f8d6017f..00f9e66b 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9306,168 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9306,180 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2125,8 +2152,20 @@ index f8d6017f..00f9e66b 100644
 +        U32 n;
 +#if defined(__EMSCRIPTEN__) && defined(BOXEDWINE_WASM_JIT)
 +        if (__builtin_expect(bp->jitFn != nullptr, 1)) {
-+            n = bp->jitFn(this);
-+            prev = nullptr;
++            n = bp->jitFn(this,
++                reg[0].u64, reg[1].u64, reg[2].u64, reg[3].u64,
++                reg[4].u64, reg[5].u64, reg[6].u64, reg[7].u64,
++                reg[8].u64, reg[9].u64, reg[10].u64, reg[11].u64,
++                reg[12].u64, reg[13].u64, reg[14].u64, reg[15].u64,
++                rflags);
++            extern std::atomic<U64> g_jitRunCount;
++            extern std::atomic<U64> g_jitRunInsns;
++            g_jitRunCount.fetch_add(1, std::memory_order_relaxed);
++            g_jitRunInsns.fetch_add(n, std::memory_order_relaxed);
++            // JIT exits land on an exact next RIP just like interpreter block
++            // exits, so keep the transition-cache link. This avoids a full
++            // block-table hash lookup after every short trace.
++            prev = bp;
 +        } else {
 +            n = execBlock(*bp);
 +            if (bp->jitState == 0 && ++bp->execCount >= 32) {
@@ -2151,10 +2190,10 @@ index f8d6017f..00f9e66b 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..52301273
+index 00000000..acca0646
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,1095 @@
+@@ -0,0 +1,3115 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2168,8 +2207,12 @@ index 00000000..52301273
 +#include <emscripten.h>
 +#include <vector>
 +#include <unordered_map>
++#include <algorithm>
 +#include <cstring>
++#include <functional>
 +#include <cstdint>
++#include <atomic>
++#include <cstdio>
 +
 +// Emscripten JS bridge: compiles Wasm bytecode buffer into a WebAssembly.Instance
 +// sharing wasmMemory and direct Wasm imports, and installs `exports.run` into
@@ -2178,7 +2221,7 @@ index 00000000..52301273
 +    const U8* bytesPtr, U32 bytesLen, U32 reuseSlot,
 +    U32 fnR8, U32 fnR16, U32 fnR32, U32 fnR64,
 +    U32 fnW8, U32 fnW16, U32 fnW32, U32 fnW64,
-+    U32 fnFb
++    U32 fnFb, U32 fnLookup
 +), {
 +    try {
 +        var bytes = new Uint8Array(wasmMemory.buffer, bytesPtr >>> 0, bytesLen >>> 0).slice();
@@ -2186,6 +2229,7 @@ index 00000000..52301273
 +        var imports = {
 +            env: {
 +                memory: wasmMemory,
++                table: wasmTable,
 +                r8:  wasmTable.get(fnR8),
 +                r16: wasmTable.get(fnR16),
 +                r32: wasmTable.get(fnR32),
@@ -2195,6 +2239,7 @@ index 00000000..52301273
 +                w32: wasmTable.get(fnW32),
 +                w64: wasmTable.get(fnW64),
 +                fb:  wasmTable.get(fnFb),
++                lj:  wasmTable.get(fnLookup),
 +            }
 +        };
 +        var inst = new WebAssembly.Instance(mod, imports);
@@ -2258,6 +2303,8 @@ index 00000000..52301273
 +    void localTee(U32 idx) { u8(0x22); uleb(idx); }
 +    void i32Const(S32 v)   { u8(0x41); sleb32(v); }
 +    void i64Const(S64 v)   { u8(0x42); sleb64(v); }
++    void f32Const(float v)  { u8(0x43); U32 x; std::memcpy(&x, &v, 4); for (int i = 0; i < 4; i++) u8((U8)(x >> (8 * i))); }
++    void f64Const(double v) { u8(0x44); U64 x; std::memcpy(&x, &v, 8); for (int i = 0; i < 8; i++) u8((U8)(x >> (8 * i))); }
 +    void i32Load(U32 off, U32 align = 2)  { u8(0x28); uleb(align); uleb(off); }
 +    void i64Load(U32 off, U32 align = 3)  { u8(0x29); uleb(align); uleb(off); }
 +    void f32Load(U32 off, U32 align = 2)  { u8(0x2A); uleb(align); uleb(off); }
@@ -2275,6 +2322,7 @@ index 00000000..52301273
 +    void v128Load(U32 off)   { u8(0xFD); uleb(0x00); uleb(0); uleb(off); }
 +    void v128Store(U32 off)  { u8(0xFD); uleb(0x0B); uleb(0); uleb(off); }
 +    void call(U32 fn)        { u8(0x10); uleb(fn); }
++    void callIndirect(U32 typeIdx) { u8(0x11); uleb(typeIdx); u8(0); }
 +    void br(U32 d)           { u8(0x0C); uleb(d); }
 +    void brIf(U32 d)         { u8(0x0D); uleb(d); }
 +};
@@ -2283,25 +2331,41 @@ index 00000000..52301273
 +enum JitImport : U32 {
 +    IMP_R8 = 0, IMP_R16 = 1, IMP_R32 = 2, IMP_R64 = 3,
 +    IMP_W8 = 4, IMP_W16 = 5, IMP_W32 = 6, IMP_W64 = 7,
-+    IMP_FB = 8,
-+    IMP_COUNT = 9
++    IMP_FB = 8, IMP_LOOKUP = 9,
++    IMP_COUNT = 10
 +};
 +
-+// Local indices in `run(param 0: i32 $cpu) -> i32`
++// Local indices in chained trace functions. Params 1..16 are x86 GPRs and
++// param 17 is rflags, so chained traces never round-trip state through memory.
 +enum JitLocal : U32 {
 +    L_CPU   = 0, // param i32
-+    L_PC    = 1, // i32: current block index in trace
-+    L_RAN   = 2, // i32: total instructions executed
-+    L_SLOT  = 3, // i32: fast TLB entry byte address
-+    L_PTR   = 4, // i32: host pointer inside page
-+    L_FLG   = 5, // i32: scratch / rflags
-+    L_T32   = 6, // i32: scratch
-+    L_EA    = 7, // i64: effective address
-+    L_PN    = 8, // i64: page number (ea >> 12)
-+    L_A     = 9, // i64: scratch
-+    L_B     = 10,// i64: scratch
-+    L_F0    = 11,// f32: scratch
-+    L_D0    = 12,// f64: scratch
++    L_REG0  = 1, // params 1..16: cached x86 GPRs passed across chained traces
++    L_RFLAGS= 17,// param 17: cached rflags passed across chained traces
++    L_PC    = 18,// i32: current block index in trace
++    L_RAN   = 19,// i32: total instructions executed
++    L_SLOT  = 20,// i32: fast TLB entry byte address
++    L_PTR   = 21,// i32: host pointer inside page
++    L_FLG   = 22,// i32: scratch / rflags
++    L_T32   = 23,// i32: scratch
++    L_EA    = 24,// i64: effective address
++    L_PN    = 25,// i64: page number (ea >> 12)
++    L_A     = 26,// i64: scratch
++    L_B     = 27,// i64: scratch
++    L_F0    = 28,// f32: scratch
++    L_D0    = 29,// f64: scratch
++    L_C     = 30,// i64: ALU result / scratch
++    L_D     = 31,// i64: scratch
++    L_R     = 32,// i64: scratch
++    L_E     = 33,// i64: scratch
++    L_F1    = 34,// f32: scratch
++    L_D1    = 35,// f64: scratch
++    L_I0    = 36,// i64: scratch
++    L_I1    = 37,// i64: scratch
++    L_T33   = 38,// i32: scratch for direct GPR stores
++    L_RPAGE = 39,// i64: last read-translated guest page
++    L_RDELTA= 40,// i32: host_offset - guest_page_base for L_RPAGE
++    L_WPAGE = 41,// i64: last write-translated guest page
++    L_WDELTA= 42,// i32: host_offset - guest_page_base for L_WPAGE
 +};
 +
 +struct CpuOffsets {
@@ -2315,7 +2379,31 @@ index 00000000..52301273
 +    U32 fastWriteTlb;
 +    U32 tlbStride; // sizeof(FastTlb) == 16
 +    U32 tlbDataOff; // offsetof(FastTlb, data) == 8
++    U32 jitChainDepth;
 +};
++
++static std::atomic<U64> g_jitFbTotal{0};
++static std::atomic<U64> g_jitFbByKind[64];
++static std::atomic<U64> g_jitFbByKindSub[1024];
++static std::atomic<U64> g_jitCompiledTraces{0};
++static std::atomic<U64> g_jitCompiledRecs{0};
++static std::atomic<U64> g_jitCompileFailures{0};
++std::atomic<U64> g_jitRunCount{0};
++std::atomic<U64> g_jitRunInsns{0};
++static std::atomic<U64> g_jitFusedBranches{0};
++
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_jit_stat(int which) {
++    if (which == 0) return (double)g_jitFbTotal.load(std::memory_order_relaxed);
++    if (which == 1) return (double)g_jitCompiledTraces.load(std::memory_order_relaxed);
++    if (which == 2) return (double)g_jitCompiledRecs.load(std::memory_order_relaxed);
++    if (which == 3) return (double)g_jitCompileFailures.load(std::memory_order_relaxed);
++    if (which == 4) return (double)g_jitRunCount.load(std::memory_order_relaxed);
++    if (which == 5) return (double)g_jitRunInsns.load(std::memory_order_relaxed);
++    if (which == 6) return (double)g_jitFusedBranches.load(std::memory_order_relaxed);
++    if (which >= 100 && which < 164) return (double)g_jitFbByKind[which - 100].load(std::memory_order_relaxed);
++    if (which >= 1000 && which < 2024) return (double)g_jitFbByKindSub[which - 1000].load(std::memory_order_relaxed);
++    return 0.0;
++}
 +
 +class WasmJit64 {
 +public:
@@ -2344,7 +2432,37 @@ index 00000000..52301273
 +        cpu->fastWrite64Miss(addr, val);
 +        return (g_k64AnyBlockWriteGen.load(std::memory_order_relaxed) != before) ? 1u : 0u;
 +    }
++    static U32 jitLookupTrace(CPU64* cpu, U64 rip) {
++        U64 h = rip * 0x9E3779B97F4A7C15ULL;
++        U32 base = (U32)((h >> 50) & ((CPU64::BBLOCK_SLOTS >> 2) - 1)) << 2;
++        for (U32 w = 0; w < 4; w++) {
++            CPU64::BBlock& bw = cpu->blockTable[base + w];
++            if (bw.startRip == rip && bw.epoch == cpu->blockEpoch && bw.jitFn) {
++                return (U32)(uintptr_t)bw.jitFn;
++            }
++        }
++        return 0;
++    }
++
++    static const char* kindName(U8 k) {
++        static const char* names[] = {
++            "MOV_RM_R","MOV_R_RM","MOV_R_R","MOV_R_MEM32","MOV_R_MEM64","MOV_MEM32_R","MOV_MEM64_R",
++            "ALU_RM_R","ALU_R_RM","ALU_RM_IMM","ALU_R_R_NF","ALU_R_IMM_NF","SHIFT_IMM","IMUL_R_RM","JCC8",
++            "TEST_RM_R","LEA","MOV_RM_IMM","MOV_R_IMM","PUSH","POP","MOVZX","MOVSX","MOVSXD",
++            "TEST_RM_IMM","INCDEC","PUSH_RM","NOP","SHIFT_CL","MOV128_LD","MOV128_ST","PLOGIC","PCMPEQ","PMOVMSKB",
++            "MOVSS_LD","MOVSS_ST","MOVSD_LD","MOVSD_ST","FP_SS","FP_SD","UCOMISS","UCOMISD",
++            "CVTSS_SD","CVTSI_FP","CVTFP_SI","CVTPS_DQ","CVTPS_PD","MOVD_TO_XMM","MOVD_FROM_XMM","MOVQ_XMM_LD",
++            "FP_PS","SHUFPS","UNARY","F7_MULDIV","CDQ","CMOV","SETCC","CALL","RET","JMP","CALL_IND","JMP_IND"
++        };
++        return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
++    }
++
 +    static U32 jitExecRecFallback(CPU64* cpu, const CPU64::BRec* rec, U64 insnRip) {
++        g_jitFbTotal.fetch_add(1, std::memory_order_relaxed);
++        if (rec->kind < 64) {
++            g_jitFbByKind[rec->kind].fetch_add(1, std::memory_order_relaxed);
++            g_jitFbByKindSub[rec->kind * 16 + (rec->sub & 15)].fetch_add(1, std::memory_order_relaxed);
++        }
 +        bool slowWrite = false;
 +        bool bailOut = false;
 +        cpu->execSingleRec(*rec, insnRip, slowWrite, bailOut);
@@ -2354,27 +2472,85 @@ index 00000000..52301273
 +    struct TraceEmitter {
 +    WBuf code;
 +    CpuOffsets off;
++    U32 cachedRegs = 0xFFFF; // cache all x64 GPRs; x64 compiler output uses r8-r15 heavily
 +
-+    // Load 64-bit GPR onto Wasm stack
++    static U32 regLocal(U8 r) { return L_REG0 + r; }
++    bool isRegCached(U8 r) const { return r < 16 && (cachedRegs & (1u << r)) != 0; }
++
++    void emitLoadAllRegs() {
++        for (U32 r = 0; r < 16; r++) {
++            if (!isRegCached((U8)r)) continue;
++            code.localGet(L_CPU);
++            code.i64Load(off.reg + r * 8);
++            code.localSet(regLocal((U8)r));
++        }
++    }
++
++    void emitStoreAllRegs() {
++        for (U32 r = 0; r < 16; r++) {
++            if (!isRegCached((U8)r)) continue;
++            code.localGet(L_CPU);
++            code.localGet(regLocal((U8)r));
++            code.i64Store(off.reg + r * 8);
++        }
++    }
++
++    void emitLoadRflags() {
++        code.localGet(L_CPU);
++        code.i32Load(off.rflags);
++        code.localSet(L_RFLAGS);
++    }
++
++    void emitStoreRflags() {
++        code.localGet(L_CPU);
++        code.localGet(L_RFLAGS);
++        code.i32Store(off.rflags);
++    }
++
++    // Load 64-bit GPR onto Wasm stack. Hot GPRs live in Wasm locals for the
++    // whole trace; memory is only synchronized at trace entry/exit and around
++    // C++ fallback records.
 +    void loadReg64(U8 r) {
++        if (isRegCached(r)) {
++            code.localGet(regLocal(r));
++            return;
++        }
 +        code.localGet(L_CPU);
 +        code.i64Load(off.reg + (U32)r * 8);
 +    }
 +    // Load 32-bit GPR onto Wasm stack (as i32)
 +    void loadReg32(U8 r) {
-+        code.localGet(L_CPU);
-+        code.i32Load(off.reg + (U32)r * 8);
++        loadReg64(r);
++        code.u8(0xA7); // i32.wrap_i64
 +    }
-+    // Store top-of-stack i64 into GPR
-+    void storeReg64Begin(U8 r) { code.localGet(L_CPU); }
-+    void storeReg64End(U8 r)   { code.i64Store(off.reg + (U32)r * 8); }
++    // Store top-of-stack i64 into GPR. Begin emits the address before the
++    // caller pushes the value; End consumes address+value.
++    void storeReg64Begin(U8 r) { if (!isRegCached(r)) code.localGet(L_CPU); }
++    void storeReg64End(U8 r)   {
++        if (isRegCached(r)) code.localSet(regLocal(r));
++        else code.i64Store(off.reg + (U32)r * 8);
++    }
 +    // Store top-of-stack i32 into GPR (zero-extended to 64-bit, x86-64 semantics!)
 +    void storeReg32ZeroExt(U8 r) {
-+        // expects i32 value on stack; saves to L_T32 then writes i64 zero-extended
-+        code.localSet(L_T32);
++        if (isRegCached(r)) {
++            code.u8(0xAD); // i64.extend_i32_u
++            code.localSet(regLocal(r));
++            return;
++        }
++        code.localSet(L_T33);
 +        code.localGet(L_CPU);
-+        code.localGet(L_T32);
++        code.localGet(L_T33);
 +        code.u8(0xAD); // i64.extend_i32_u
++        code.i64Store(off.reg + (U32)r * 8);
++    }
++    void emitStoreReg64FromLocal(U8 r, U32 local) {
++        if (isRegCached(r)) {
++            code.localGet(local);
++            code.localSet(regLocal(r));
++            return;
++        }
++        code.localGet(L_CPU);
++        code.localGet(local);
 +        code.i64Store(off.reg + (U32)r * 8);
 +    }
 +
@@ -2425,33 +2601,63 @@ index 00000000..52301273
 +
 +    // Inline fast-TLB read of `bytes` (1, 2, 4, or 8) from L_EA.
 +    // Pushes i32 (for bytes=1,2,4) or i64 (for bytes=8) onto stack.
++    // One page translation is cached in locals across the trace; stack-heavy
++    // x64 code otherwise pays the full 256-entry TLB lookup for every byte.
 +    void emitFastRead(U32 bytes) {
 +        U8 resType = (bytes == 8) ? 0x7E : 0x7F;
-+        // L_PN = L_EA >> 12
 +        code.localGet(L_EA); code.i64Const(12); code.u8(0x88); // i64.shr_u
 +        code.localTee(L_PN);
-+        // L_SLOT = L_CPU + off.fastReadTlb + ((i32.wrap_i64(L_PN) & 255) << 4)
-+        code.u8(0xA7); // i32.wrap_i64
-+        code.i32Const(255); code.u8(0x71); // i32.and
-+        code.i32Const(4); code.u8(0x74);   // i32.shl (* 16)
-+        code.localGet(L_CPU); code.u8(0x6A); // i32.add
-+        code.localTee(L_SLOT);
-+        // Check: i64.load(L_SLOT + off.fastReadTlb) == L_PN && ((ea & 0xFFF) <= 4096 - bytes)
-+        code.i64Load(off.fastReadTlb);
-+        code.localGet(L_PN);
++
++        // Condition: cached page match, plus not crossing a page boundary.
++        // localTee leaves the page number on the operand stack for this compare.
++        code.localGet(L_RPAGE);
 +        code.u8(0x51); // i64.eq
 +        if (bytes > 1) {
-+            code.localGet(L_EA); code.u8(0xA7); // i32.wrap_i64
-+            code.i32Const(0xFFF); code.u8(0x71); // i32.and
++            code.localGet(L_EA); code.u8(0xA7);
++            code.i32Const(0xFFF); code.u8(0x71);
 +            code.localTee(L_T32);
 +            code.i32Const((S32)(4096 - bytes));
 +            code.u8(0x4D); // i32.le_u
 +            code.u8(0x71); // i32.and
 +        }
-+        code.u8(0x04); code.u8(resType); // if (resType)
-+        // Fast hit!
++        code.u8(0x04); code.u8(resType); // if (cached hit)
++        code.localGet(L_EA); code.u8(0xA7);
++        code.localGet(L_RDELTA); code.u8(0x6A);
++        if (bytes == 1) code.i32Load8U(0);
++        else if (bytes == 2) code.i32Load16U(0);
++        else if (bytes == 4) code.i32Load(0, 0);
++        else code.i64Load(0, 0);
++        code.u8(0x05); // else full TLB lookup
++
++        // L_SLOT = L_CPU + off.fastReadTlb + ((i32.wrap_i64(L_PN) & 255) << 4)
++        code.localGet(L_PN);
++        code.u8(0xA7); // i32.wrap_i64
++        code.i32Const(255); code.u8(0x71); // i32.and
++        code.i32Const(4); code.u8(0x74);   // i32.shl (* 16)
++        code.localGet(L_CPU); code.u8(0x6A); // i32.add
++        code.localTee(L_SLOT);
++        // Check: fastReadTlb page == L_PN && not crossing a page boundary
++        code.i64Load(off.fastReadTlb);
++        code.localGet(L_PN);
++        code.u8(0x51); // i64.eq
++        if (bytes > 1) {
++            code.localGet(L_T32);
++            code.i32Const((S32)(4096 - bytes));
++            code.u8(0x4D); // i32.le_u
++            code.u8(0x71); // i32.and
++        }
++        code.u8(0x04); code.u8(resType); // if (TLB hit)
++        // Data pointer, kept on stack for the actual load. Also update the
++        // one-entry local translation cache: delta = data - (pn << 12).
 +        code.localGet(L_SLOT);
 +        code.i32Load(off.fastReadTlb + off.tlbDataOff);
++        code.localTee(L_T33);
++        code.localGet(L_T33);
++        code.localGet(L_PN); code.u8(0xA7);
++        code.i32Const(12); code.u8(0x74); // i32.shl
++        code.u8(0x6B); // i32.sub
++        code.localSet(L_RDELTA);
++        code.localGet(L_PN); code.localSet(L_RPAGE);
 +        if (bytes > 1) {
 +            code.localGet(L_T32);
 +        } else {
@@ -2466,7 +2672,13 @@ index 00000000..52301273
 +        code.localGet(L_CPU);
 +        code.localGet(L_EA);
 +        code.call(bytes == 1 ? IMP_R8 : bytes == 2 ? IMP_R16 : bytes == 4 ? IMP_R32 : IMP_R64);
-+        code.u8(0x0B); // end if
++        code.u8(0x0B); // end TLB if
++        code.u8(0x0B); // end cached if
++    }
++
++    void emitInvalidateTlbCache() {
++        code.i64Const(-1); code.localSet(L_RPAGE);
++        code.i64Const(-1); code.localSet(L_WPAGE);
 +    }
 +
 +    // Inline fast-TLB write of `bytes` (1, 2, 4, or 8) to L_EA.
@@ -2475,6 +2687,28 @@ index 00000000..52301273
 +    void emitFastWrite(U32 bytes, U64 nextRip, U32 insnsDone, U32 exitDepth) {
 +        code.localGet(L_EA); code.i64Const(12); code.u8(0x88); // i64.shr_u
 +        code.localTee(L_PN);
++
++        code.localGet(L_WPAGE); code.u8(0x51);
++        if (bytes > 1) {
++            code.localGet(L_EA); code.u8(0xA7);
++            code.i32Const(0xFFF); code.u8(0x71);
++            code.localTee(L_PTR);
++            code.i32Const((S32)(4096 - bytes));
++            code.u8(0x4D); // i32.le_u
++            code.u8(0x71); // i32.and
++        }
++        code.u8(0x04); code.u8(0x40); // if cached hit
++        code.localGet(L_EA); code.u8(0xA7);
++        code.localGet(L_WDELTA); code.u8(0x6A);
++        if (bytes == 8) code.localGet(L_A);
++        else code.localGet(L_T32);
++        if (bytes == 1) code.i32Store8(0);
++        else if (bytes == 2) code.i32Store16(0);
++        else if (bytes == 4) code.i32Store(0, 0);
++        else code.i64Store(0, 0);
++        code.u8(0x05); // else full TLB lookup
++
++        code.localGet(L_PN);
 +        code.u8(0xA7);
 +        code.i32Const(255); code.u8(0x71);
 +        code.i32Const(4); code.u8(0x74);
@@ -2484,17 +2718,21 @@ index 00000000..52301273
 +        code.localGet(L_PN);
 +        code.u8(0x51); // i64.eq
 +        if (bytes > 1) {
-+            code.localGet(L_EA); code.u8(0xA7);
-+            code.i32Const(0xFFF); code.u8(0x71);
-+            code.localTee(L_PTR);
++            code.localGet(L_PTR);
 +            code.i32Const((S32)(4096 - bytes));
 +            code.u8(0x4D); // i32.le_u
 +            code.u8(0x71); // i32.and
 +        }
-+        code.u8(0x04); code.u8(0x40); // if void
-+        // Fast hit (fastWriteTlb NEVER caches code pages -> guaranteed non-SMC!)
++        code.u8(0x04); code.u8(0x40); // if TLB hit
 +        code.localGet(L_SLOT);
 +        code.i32Load(off.fastWriteTlb + off.tlbDataOff);
++        code.localTee(L_T33);
++        code.localGet(L_T33);
++        code.localGet(L_PN); code.u8(0xA7);
++        code.i32Const(12); code.u8(0x74);
++        code.u8(0x6B); // i32.sub
++        code.localSet(L_WDELTA);
++        code.localGet(L_PN); code.localSet(L_WPAGE);
 +        if (bytes > 1) {
 +            code.localGet(L_PTR);
 +        } else {
@@ -2517,17 +2755,21 @@ index 00000000..52301273
 +        code.localGet(L_CPU);
 +        code.i64Const((S64)nextRip);
 +        code.i64Store(off.rip);
-+        code.localGet(L_RAN); code.i32Const((S32)insnsDone); code.u8(0x6A); code.localSet(L_RAN);
-+        code.br(exitDepth + 2); // +1 for outer if, +1 for inner if
-+        code.u8(0x0B); // end inner if
-+        code.u8(0x0B); // end outer if
++        code.localGet(L_RAN);
++        code.i32Const((S32)insnsDone);
++        code.u8(0x6A);
++        code.localSet(L_RAN);
++        code.br(exitDepth + 3);
++        code.u8(0x0B); // end if slowWrite
++        code.u8(0x0B); // end TLB if
++        code.u8(0x0B); // end cached if
 +    }
 +
 +    // Emit inline rflags evaluation for x86 Jcc condition `cc` (0..15).
 +    // Pushes i32 (0 or 1) onto stack.
 +    void emitEvalCC(U8 cc) {
-+        // Load rflags into L_FLG
-+        code.localGet(L_CPU); code.i32Load(off.rflags); code.localSet(L_FLG);
++        // Load cached rflags into L_FLG
++        code.localGet(L_RFLAGS); code.localSet(L_FLG);
 +        auto bit = [&](U32 mask) {
 +            code.localGet(L_FLG); code.i32Const((S32)mask); code.u8(0x71); code.i32Const(0); code.u8(0x47);
 +        };
@@ -2576,6 +2818,1350 @@ index 00000000..52301273
 +        }
 +    }
 +
++    // Mask an i64 local to the x86 operand width.
++    void emitMaskLocal(U32 width, U32 local) {
++        if (width >= 8) return;
++        U64 mask = (1ULL << (width * 8)) - 1ULL;
++        code.localGet(local);
++        code.i64Const((S64)mask);
++        code.u8(0x83); // i64.and
++        code.localSet(local);
++    }
++
++    // Load a GPR as a zero-extended i64, including legacy high-byte registers.
++    void emitLoadReg(U8 r, U32 size, bool rexPresent) {
++        if (size == 8) {
++            loadReg64(r);
++            return;
++        }
++        U8 phys = r;
++        bool high8 = false;
++        if (size == 1 && !rexPresent && r >= 4 && r <= 7) {
++            phys = (U8)(r - 4);
++            high8 = true;
++        }
++        loadReg32(phys);
++        code.u8(0xAD); // i64.extend_i32_u
++        if (high8) {
++            code.i64Const(8);
++            code.u8(0x88); // i64.shr_u
++        }
++        if (size == 1) {
++            code.i64Const(0xFF);
++            code.u8(0x83);
++        } else if (size == 2) {
++            code.i64Const(0xFFFF);
++            code.u8(0x83);
++        }
++    }
++
++    // Load rm operand as a zero-extended i64 into `local`.
++    void emitLoadRMTo(const CPU64::BRecipe& mr, U32 size, bool rexPresent, U32 local) {
++        if (mr.isReg) {
++            emitLoadReg(mr.rmIndex, size, rexPresent);
++        } else {
++            emitEA(mr);
++            emitFastRead(size);
++            if (size < 8) code.u8(0xAD); // i64.extend_i32_u
++        }
++        code.localSet(local);
++    }
++
++    // Store L_C into a GPR with exact x86 partial-register semantics.
++    void emitStoreRegFromC(U8 r, U32 size, bool rexPresent) {
++        if (size == 8) {
++            if (isRegCached(r)) {
++                code.localGet(L_C);
++                code.localSet(regLocal(r));
++            } else {
++                code.localGet(L_CPU);
++                code.localGet(L_C);
++                code.i64Store(off.reg + (U32)r * 8);
++            }
++            return;
++        }
++        if (size == 4) {
++            code.localGet(L_C);
++            code.u8(0xA7); // i32.wrap_i64
++            if (isRegCached(r)) {
++                code.u8(0xAD); // i64.extend_i32_u
++                code.localSet(regLocal(r));
++            } else {
++                code.localSet(L_T33);
++                code.localGet(L_CPU);
++                code.localGet(L_T33);
++                code.u8(0xAD); // i64.extend_i32_u (32-bit writes zero-extend)
++                code.i64Store(off.reg + (U32)r * 8);
++            }
++            return;
++        }
++        U8 phys = r;
++        bool high8 = false;
++        if (size == 1 && !rexPresent && r >= 4 && r <= 7) {
++            phys = (U8)(r - 4);
++            high8 = true;
++        }
++        U64 valueMask = (size == 2) ? 0xFFFFULL : (high8 ? 0xFF00ULL : 0xFFULL);
++        U64 keepMask = ~valueMask;
++        loadReg64(phys);
++        code.i64Const((S64)keepMask);
++        code.u8(0x83); // i64.and
++        code.localGet(L_C);
++        if (high8) {
++            code.i64Const(8);
++            code.u8(0x86); // i64.shl
++        }
++        code.i64Const((S64)valueMask);
++        code.u8(0x83); // i64.and
++        code.u8(0x84); // i64.or
++        code.localSet(L_I0);
++        if (isRegCached(phys)) {
++            code.localGet(L_I0);
++            code.localSet(regLocal(phys));
++        } else {
++            code.localGet(L_CPU);
++            code.localGet(L_I0);
++            code.i64Store(off.reg + (U32)phys * 8);
++        }
++    }
++
++    // Store L_C into rm. Memory writes use the effective address already in L_EA.
++    void emitStoreRMFromC(const CPU64::BRecipe& mr, U32 size, bool rexPresent,
++                          U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        if (mr.isReg) {
++            emitStoreRegFromC(mr.rmIndex, size, rexPresent);
++            return;
++        }
++        if (size == 8) {
++            code.localGet(L_C);
++            code.localSet(L_A);
++        } else {
++            code.localGet(L_C);
++            code.u8(0xA7); // i32.wrap_i64
++            code.localSet(L_T32);
++        }
++        emitFastWrite(size, nextRip, insnsDone, exitDepth);
++    }
++
++    void emitFlagsBegin() {
++        constexpr U32 clear = X64_CF | X64_PF | X64_AF | X64_ZF | X64_SF | X64_OF;
++        code.localGet(L_RFLAGS);
++        code.i32Const((S32)~clear);
++        code.u8(0x71); // i32.and
++        code.localSet(L_FLG);
++    }
++
++    void emitFlagsEnd() {
++        code.localGet(L_FLG);
++        code.localSet(L_RFLAGS);
++    }
++
++    // Expects an i32 0/1 condition on the stack; ORs `bit` into L_FLG when set.
++    void emitOrFlagI32(U32 bit) {
++        code.i32Const((S32)bit);
++        code.u8(0x6C); // i32.mul
++        code.localGet(L_FLG);
++        code.u8(0x72); // i32.or
++        code.localSet(L_FLG);
++    }
++
++    // Expects an i64 value on the stack; ORs `bit` if it is nonzero.
++    void emitOrFlagI64Nonzero(U32 bit) {
++        code.i64Const(0);
++        code.u8(0x52); // i64.ne
++        emitOrFlagI32(bit);
++    }
++
++    void emitOrFlagsConst(U32 bits) {
++        code.localGet(L_FLG);
++        code.i32Const((S32)bits);
++        code.u8(0x72); // i32.or
++        code.localSet(L_FLG);
++    }
++
++    // ZF/SF/PF from masked result in L_C.
++    void emitSZP(U32 width) {
++        U64 sb = 1ULL << (width * 8 - 1);
++        code.localGet(L_C);
++        code.u8(0x50); // i64.eqz
++        emitOrFlagI32(X64_ZF);
++
++        code.localGet(L_C);
++        code.i64Const((S64)sb);
++        code.u8(0x83); // i64.and
++        emitOrFlagI64Nonzero(X64_SF);
++
++        code.localGet(L_C);
++        code.u8(0xA7); // i32.wrap_i64
++        code.i32Const(0xFF);
++        code.u8(0x71); // i32.and
++        code.u8(0x69); // i32.popcnt
++        code.i32Const(1);
++        code.u8(0x71); // i32.and
++        code.u8(0x45); // i32.eqz (even parity)
++        emitOrFlagI32(X64_PF);
++    }
++
++    // ADD flags from masked lhs L_A, rhs L_B, result L_C.
++    void emitFlagsAddBody(U32 width) {
++        U64 sb = 1ULL << (width * 8 - 1);
++        code.localGet(L_C);
++        code.localGet(L_A);
++        code.u8(0x54); // i64.lt_u (wrapped result < lhs => carry)
++        emitOrFlagI32(X64_CF);
++
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x85); // i64.xor
++        code.i64Const(-1);
++        code.u8(0x85); // i64.xor => ~(a ^ b)
++        code.localGet(L_A);
++        code.localGet(L_C);
++        code.u8(0x85); // i64.xor
++        code.u8(0x83); // i64.and
++        code.i64Const((S64)sb);
++        code.u8(0x83); // i64.and
++        emitOrFlagI64Nonzero(X64_OF);
++
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x85);
++        code.localGet(L_C);
++        code.u8(0x85);
++        code.i64Const(0x10);
++        code.u8(0x83);
++        emitOrFlagI64Nonzero(X64_AF);
++        emitSZP(width);
++    }
++
++    // SUB/CMP flags from masked lhs L_A, rhs L_B, result L_C.
++    void emitFlagsSubBody(U32 width) {
++        U64 sb = 1ULL << (width * 8 - 1);
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x54); // i64.lt_u (borrow)
++        emitOrFlagI32(X64_CF);
++
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x85); // i64.xor
++        code.localGet(L_A);
++        code.localGet(L_C);
++        code.u8(0x85); // i64.xor
++        code.u8(0x83); // i64.and
++        code.i64Const((S64)sb);
++        code.u8(0x83); // i64.and
++        emitOrFlagI64Nonzero(X64_OF);
++
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x85);
++        code.localGet(L_C);
++        code.u8(0x85);
++        code.i64Const(0x10);
++        code.u8(0x83);
++        emitOrFlagI64Nonzero(X64_AF);
++        emitSZP(width);
++    }
++
++    // SBB flags from masked lhs L_A, rhs L_B, result L_C. L_E is 0/1 carry-in.
++    void emitFlagsSbbBody(U32 width) {
++        U64 sb = 1ULL << (width * 8 - 1);
++        // CF: a < b, or a == b while borrowing one more.
++        code.localGet(L_A); code.localGet(L_B); code.u8(0x54); // i64.lt_u
++        code.localGet(L_A); code.localGet(L_B); code.u8(0x51); // i64.eq
++        code.localGet(L_E); code.u8(0xA7); // i32.wrap_i64
++        code.u8(0x71); // i32.and
++        code.u8(0x72); // i32.or
++        emitOrFlagI32(X64_CF);
++
++        // OF: subtraction sign overflow, same sign-bit recurrence as SUB.
++        code.localGet(L_A); code.localGet(L_B); code.u8(0x85);
++        code.localGet(L_A); code.localGet(L_C); code.u8(0x85);
++        code.u8(0x83); code.i64Const((S64)sb); code.u8(0x83);
++        emitOrFlagI64Nonzero(X64_OF);
++
++        // AF: borrow from bit 4, exactly (a&15) < (b&15)+carry-in.
++        code.localGet(L_A); code.i64Const(0xF); code.u8(0x83);
++        code.localGet(L_B); code.i64Const(0xF); code.u8(0x83);
++        code.localGet(L_E); code.u8(0x7C); // i64.add
++        code.u8(0x54); // i64.lt_u
++        emitOrFlagI32(X64_AF);
++        emitSZP(width);
++    }
++
++    void emitComputeAlu(U8 sub, U32 width) {
++        code.localGet(L_A);
++        code.localGet(L_B);
++        switch (sub) {
++        case 0: code.u8(0x7C); break; // i64.add
++        case 1: code.u8(0x84); break; // i64.or
++        case 4: code.u8(0x83); break; // i64.and
++        case 5: case 7: code.u8(0x7D); break; // i64.sub
++        case 6: code.u8(0x85); break; // i64.xor
++        default: code.u8(0x7C); break;
++        }
++        code.localSet(L_C);
++        emitMaskLocal(width, L_C);
++    }
++
++    void emitFlagsForAlu(U8 sub, U32 width) {
++        emitFlagsBegin();
++        if (sub == 0) emitFlagsAddBody(width);
++        else if (sub == 5 || sub == 7) emitFlagsSubBody(width);
++        else emitSZP(width); // OR/AND/XOR also clear CF/OF/AF via emitFlagsBegin
++        emitFlagsEnd();
++    }
++
++    // Inline ADD/OR/AND/SUB/XOR/CMP forms. ADC/SBB still use the exact fallback.
++    bool emitAluInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth, bool flagsDead) {
++        if (rec.sub == 2) return false;
++        U32 size = rec.size;
++        bool rex = rec.rexPresent != 0;
++        bool destIsRM = (rec.kind != CPU64::BK_ALU_R_RM);
++
++        if (destIsRM) emitLoadRMTo(rec.mr, size, rex, L_A);
++        else emitLoadReg(rec.mr.regField, size, rex), code.localSet(L_A);
++
++        if (rec.kind == CPU64::BK_ALU_RM_IMM) {
++            code.i64Const((S64)rec.imm);
++            code.localSet(L_B);
++        } else if (rec.kind == CPU64::BK_ALU_RM_R) {
++            emitLoadReg(rec.mr.regField, size, rex);
++            code.localSet(L_B);
++        } else {
++            emitLoadRMTo(rec.mr, size, rex, L_B);
++        }
++        emitMaskLocal(size, L_A);
++        emitMaskLocal(size, L_B);
++        if (rec.sub == 3) {
++            // Capture CF before the operation, then compute A - B - CF.
++            code.localGet(L_RFLAGS); code.i32Const(X64_CF); code.u8(0x71);
++            code.i32Const(0); code.u8(0x47); // i32.ne
++            code.u8(0xAD); // i64.extend_i32_u
++            code.localSet(L_E);
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x7D);
++            code.localGet(L_E); code.u8(0x7D);
++            code.localSet(L_C);
++            emitMaskLocal(size, L_C);
++            if (!rec.noFlags && !flagsDead) {
++                emitFlagsBegin();
++                emitFlagsSbbBody(size);
++                emitFlagsEnd();
++            }
++        } else {
++            emitComputeAlu(rec.sub, size);
++            if (!rec.noFlags && !flagsDead) emitFlagsForAlu(rec.sub, size);
++        }
++        if (rec.sub != 7) {
++            if (destIsRM) emitStoreRMFromC(rec.mr, size, rex, nextRip, insnsDone, exitDepth);
++            else emitStoreRegFromC(rec.mr.regField, size, rex);
++        }
++        return true;
++    }
++
++
++    bool emitLoadCmpOperands(const CPU64::BRec& rec) {
++        U32 size = rec.size;
++        bool rex = rec.rexPresent != 0;
++        bool destIsRM = (rec.kind != CPU64::BK_ALU_R_RM);
++        if (destIsRM) emitLoadRMTo(rec.mr, size, rex, L_A);
++        else { emitLoadReg(rec.mr.regField, size, rex); code.localSet(L_A); }
++        if (rec.kind == CPU64::BK_ALU_RM_IMM) {
++            code.i64Const((S64)rec.imm);
++        } else if (rec.kind == CPU64::BK_ALU_RM_R) {
++            emitLoadReg(rec.mr.regField, size, rex);
++        } else {
++            emitLoadRMTo(rec.mr, size, rex, L_B);
++            code.localGet(L_B);
++        }
++        code.localSet(L_B);
++        // Fusion compares operands directly without first materializing the
++        // width-masked ALU result, so both inputs must be width-normalized.
++        // In particular imm8/imm32 forms may carry sign bits above the operand
++        // width; comparing those raw bits breaks equality and unsigned branches.
++        emitMaskLocal(size, L_A);
++        emitMaskLocal(size, L_B);
++        return true;
++    }
++
++    // Push the exact integer condition for CMP/TEST + Jcc without materializing rflags.
++    bool emitFusedBranchCondition(const CPU64::BRec& rec, U8 cc) {
++        U8 base = cc & 0xE;
++        if (rec.kind == CPU64::BK_TEST_RM_R || rec.kind == CPU64::BK_TEST_RM_IMM) {
++            if (base != 0x4) return false; // only Z/NZ is common and trivially exact for TEST
++            emitTestOperands(rec);
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x83); // i64.and
++            code.localSet(L_C);
++            emitMaskLocal(rec.size, L_C);
++            code.localGet(L_C); code.i64Const(0); code.u8(0x51); // i64.eq
++        } else {
++            if (!(base == 0x2 || base == 0x4 || base == 0x6 || base == 0xC || base == 0xE)) return false;
++            emitLoadCmpOperands(rec);
++            if (base == 0x4) { // equal
++                code.localGet(L_A); code.localGet(L_B); code.u8(0x51); // i64.eq
++            } else if (base == 0x2 || base == 0x6) { // unsigned below / below-or-equal
++                code.localGet(L_A); code.localGet(L_B);
++                code.u8(base == 0x2 ? 0x54 : 0x58); // i64.lt_u / le_u
++            } else { // signed less / less-or-equal
++                code.localGet(L_A); emitSignExtendLow(rec.size);
++                code.localGet(L_B); emitSignExtendLow(rec.size);
++                code.u8(base == 0xC ? 0x53 : 0x57); // i64.lt_s / le_s
++            }
++        }
++        if (cc & 1) code.u8(0x45); // i32.eqz
++        return true;
++    }
++
++    void emitTestOperands(const CPU64::BRec& rec) {
++        bool rex = rec.rexPresent != 0;
++        emitLoadRMTo(rec.mr, rec.size, rex, L_A);
++        if (rec.kind == CPU64::BK_TEST_RM_IMM) {
++            code.i64Const((S64)rec.imm);
++        } else {
++            emitLoadReg(rec.mr.regField, rec.size, rex);
++        }
++        code.localSet(L_B);
++    }
++
++    bool emitImulInstruction(const CPU64::BRec& rec) {
++        U32 size = rec.size;
++        if (size != 4 && size != 8) return false;
++        bool rex = rec.rexPresent != 0;
++        // First multiplicand: either the destination register (two-operand
++        // form) or the immediate (three-operand form); multiplication is
++        // commutative, so operand order does not matter for the low result.
++        if (rec.sub) {
++            code.i64Const((S64)rec.imm);
++        } else {
++            emitLoadReg(rec.mr.regField, size, rex);
++        }
++        if (size == 4) emitSignExtendLow(4);
++        code.localSet(L_A);
++        emitLoadRMTo(rec.mr, size, rex, L_B);
++        code.localGet(L_B);
++        if (size == 4) emitSignExtendLow(4);
++        code.localSet(L_B);
++
++        code.localGet(L_A); code.localSet(L_I0);
++        code.localGet(L_B); code.localSet(L_I1);
++        code.localGet(L_A); code.localGet(L_B); code.u8(0x7E); // i64.mul
++        code.localSet(L_C);
++
++        // Exact x86 IMUL CF/OF: set when the full signed product does not fit
++        // in the destination width. Other flags are left untouched.
++        code.localGet(L_RFLAGS);
++        code.i32Const((S32)~(X64_CF | X64_OF));
++        code.u8(0x71);
++        code.localSet(L_FLG);
++        if (size == 4) {
++            code.localGet(L_C);
++            code.localGet(L_C);
++            code.u8(0xA7); // low32
++            code.u8(0xAC); // sign-extended low32
++            code.u8(0x52); // i64.ne => overflow
++        } else {
++            // Unsigned high half via 32-bit limbs, then correct for signedness:
++            // signedHigh = unsignedHigh - (a<0 ? b : 0) - (b<0 ? a : 0).
++            auto limb32 = [&](U32 local, U32 shift, U32 out) {
++                code.localGet(local);
++                if (shift) { code.i64Const(shift); code.u8(0x88); }
++                code.i64Const(0xFFFFFFFFLL); code.u8(0x83);
++                code.localSet(out);
++            };
++            // L_D=a0, L_R=a1, L_E=b0, scratch reuse L_A/L_B after their original
++            // values were copied into locals already. p00 in L_PN, p01 in L_A,
++            // p10 in L_B, p11 in L_EA.
++            // (This is longer than the 32-bit path but still far cheaper than a
++            // C++ fallback in multiplication-heavy game code.)
++            code.localGet(L_A); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_D);
++            code.localGet(L_A); code.i64Const(32); code.u8(0x88); code.localSet(L_R);
++            code.localGet(L_B); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_E);
++            code.localGet(L_B); code.i64Const(32); code.u8(0x88); code.localSet(L_PN);
++            // p01 = a0*b1; p10 = a1*b0; p11 = a1*b1; p00 = a0*b0
++            code.localGet(L_D); code.localGet(L_PN); code.u8(0x7E); code.localSet(L_A); // p01
++            code.localGet(L_R); code.localGet(L_E); code.u8(0x7E); code.localSet(L_B); // p10
++            code.localGet(L_R); code.localGet(L_PN); code.u8(0x7E); code.localSet(L_EA); // p11
++            code.localGet(L_D); code.localGet(L_E); code.u8(0x7E); code.localSet(L_PN); // p00
++            // middle = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
++            code.localGet(L_PN); code.i64Const(32); code.u8(0x88);
++            code.localGet(L_A); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.u8(0x7C);
++            code.localGet(L_B); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.u8(0x7C);
++            code.localSet(L_PN); // middle
++            // high = p11 + (p01 >> 32) + (p10 >> 32) + (middle >> 32)
++            code.localGet(L_EA);
++            code.localGet(L_A); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localGet(L_B); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localGet(L_PN); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localSet(L_EA); // unsigned high
++            // Signed correction using the preserved original operands.
++            code.localGet(L_I0); code.localSet(L_A);
++            code.localGet(L_I1); code.localSet(L_B);
++            // if a < 0 subtract b
++            code.localGet(L_A); code.i64Const(0); code.u8(0x53); // i64.lt_s
++            code.u8(0x04); code.u8(0x40);
++            code.localGet(L_EA); code.localGet(L_B); code.u8(0x7D); code.localSet(L_EA);
++            code.u8(0x0B);
++            // if b < 0 subtract a
++            code.localGet(L_B); code.i64Const(0); code.u8(0x53);
++            code.u8(0x04); code.u8(0x40);
++            code.localGet(L_EA); code.localGet(L_A); code.u8(0x7D); code.localSet(L_EA);
++            code.u8(0x0B);
++            // overflow if signedHigh != sign-extension of low result
++            code.localGet(L_EA);
++            code.localGet(L_C); code.i64Const(63); code.u8(0x87); // i64.shr_s
++            code.u8(0x52); // i64.ne
++        }
++        emitOrFlagI32(X64_CF);
++        // Same overflow predicate is still in no reuse form; recompute cheaply
++        // for OF by testing flags bit CF just set: x86 sets CF and OF together.
++        code.localGet(L_FLG); code.i32Const(X64_CF); code.u8(0x71); code.i32Const(0); code.u8(0x47);
++        emitOrFlagI32(X64_OF);
++        emitFlagsEnd();
++
++        if (size == 4) emitMaskLocal(4, L_C);
++        emitStoreRegFromC(rec.mr.regField, size, rex);
++        return true;
++    }
++
++    bool emitTestInstruction(const CPU64::BRec& rec) {
++        U32 size = rec.size;
++        bool rex = rec.rexPresent != 0;
++        emitLoadRMTo(rec.mr, size, rex, L_A);
++        if (rec.kind == CPU64::BK_TEST_RM_IMM) {
++            code.i64Const((S64)rec.imm);
++            code.localSet(L_B);
++        } else {
++            emitLoadReg(rec.mr.regField, size, rex);
++            code.localSet(L_B);
++        }
++        emitMaskLocal(size, L_A);
++        emitMaskLocal(size, L_B);
++        code.localGet(L_A);
++        code.localGet(L_B);
++        code.u8(0x83); // i64.and
++        code.localSet(L_C);
++        emitMaskLocal(size, L_C);
++        emitFlagsBegin();
++        emitSZP(size);
++        emitFlagsEnd();
++        return true;
++    }
++
++    bool emitIncDecInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        U32 size = rec.size;
++        bool rex = rec.rexPresent != 0;
++        emitLoadRMTo(rec.mr, size, rex, L_A);
++        code.i64Const(1);
++        code.localSet(L_B);
++        emitMaskLocal(size, L_A);
++        emitComputeAlu(rec.sub == 0 ? 0 : 5, size);
++        if (!rec.noFlags) {
++            // INC/DEC preserve CF. Capture it before computing the other flags.
++            code.localGet(L_RFLAGS);
++            code.i32Const(X64_CF);
++            code.u8(0x71);
++            code.localSet(L_T32);
++            emitFlagsBegin();
++            if (rec.sub == 0) emitFlagsAddBody(size);
++            else emitFlagsSubBody(size);
++            code.localGet(L_FLG);
++            code.i32Const((S32)~X64_CF);
++            code.u8(0x71);
++            code.localGet(L_T32);
++            code.u8(0x72);
++            code.localSet(L_FLG);
++            emitFlagsEnd();
++        }
++        emitStoreRMFromC(rec.mr, size, rex, nextRip, insnsDone, exitDepth);
++        return true;
++    }
++
++    void emitShiftFlagsBegin() {
++        // Shifts preserve AF (undefined, but this matches CPU64::doShift).
++        constexpr U32 clear = X64_CF | X64_OF | X64_ZF | X64_SF | X64_PF;
++        code.localGet(L_RFLAGS);
++        code.i32Const((S32)~clear);
++        code.u8(0x71);
++        code.localSet(L_FLG);
++    }
++
++    // Expects an i64 value on the stack and sign-extends its low `width` bytes to i64.
++    void emitSignExtendLow(U32 width) {
++        if (width >= 8) return;
++        U32 shift = 64 - width * 8;
++        code.i64Const((S64)shift);
++        code.u8(0x86); // i64.shl
++        code.i64Const((S64)shift);
++        code.u8(0x87); // i64.shr_s
++    }
++
++    // Inline register SHL/SHR/SAR (immediate or CL). Memory and rotate forms stay on fallback.
++    bool emitShiftInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        if (!(rec.sub == 0 || rec.sub == 4 || rec.sub == 5 || rec.sub == 6 || rec.sub == 7)) return false;
++        U32 size = rec.size;
++        bool rex = rec.rexPresent != 0;
++        U32 wbits = size * 8;
++        U64 sb = 1ULL << (wbits - 1);
++
++        if (rec.mr.isReg) emitLoadReg(rec.mr.rmIndex, size, rex);
++        else emitLoadRMTo(rec.mr, size, rex, L_A);
++        if (rec.mr.isReg) code.localSet(L_A);
++        if (rec.kind == CPU64::BK_SHIFT_IMM) {
++            code.i64Const((S64)rec.imm);
++        } else {
++            loadReg32(X64_RCX);
++            code.i32Const((S32)rec.imm); // builder stores the width mask here
++            code.u8(0x71); // i32.and
++            code.u8(0xAD); // i64.extend_i32_u
++        }
++        code.localSet(L_D);
++
++        if (rec.sub == 0) { // ROL
++            code.localGet(L_D);
++            code.u8(0x50); // i64.eqz
++            code.u8(0x04); code.u8(0x40); // if count == 0: exact no-op
++            code.u8(0x05); // else count != 0
++
++            // c = count % wbits. Wasm shift counts are modulo 64, which also
++            // makes the c==0 rotation expression produce the original value.
++            code.localGet(L_D); code.i64Const((S64)wbits); code.u8(0x82); // i64.rem_u
++            code.localSet(L_E);
++            code.localGet(L_A); code.localGet(L_E); code.u8(0x86); // shl
++            code.localGet(L_A);
++            code.i64Const((S64)wbits); code.localGet(L_E); code.u8(0x7D); // wbits-c
++            code.u8(0x88); // shr_u
++            code.u8(0x84); // or
++            code.localSet(L_C);
++            emitMaskLocal(size, L_C);
++
++            // Rotates only update CF always and OF when count==1; SZP are preserved.
++            code.localGet(L_RFLAGS);
++            code.i32Const((S32)~(X64_CF | X64_OF));
++            code.u8(0x71); // i32.and
++            code.localSet(L_FLG);
++            code.localGet(L_C); code.i64Const(1); code.u8(0x83);
++            code.localSet(L_R); // CF bit as i64
++            code.localGet(L_R); emitOrFlagI64Nonzero(X64_CF);
++
++            code.localGet(L_D); code.i64Const(1); code.u8(0x51); // count == 1
++            code.u8(0x04); code.u8(0x40);
++            code.localGet(L_C); code.i64Const((S64)sb); code.u8(0x83);
++            code.i64Const(0); code.u8(0x52); // msb(result) != 0
++            code.localGet(L_R); code.i64Const(0); code.u8(0x52); // cf != 0
++            code.u8(0x73); // i32.xor
++            emitOrFlagI32(X64_OF);
++            code.u8(0x0B);
++            emitFlagsEnd();
++            emitStoreRMFromC(rec.mr, size, rex, nextRip, insnsDone, exitDepth + 1);
++            code.u8(0x0B); // end count != 0
++            return true;
++        }
++
++        code.localGet(L_A);
++        code.localSet(L_C);
++
++        code.localGet(L_D);
++        code.u8(0x50); // i64.eqz
++        code.u8(0x04); code.u8(0x40); // if count == 0
++        // No flag update. Keeping the register write below is exact for registers;
++        // for 32-bit shifts it also reproduces x86-64 zero-extension.
++        code.u8(0x05); // else count != 0
++
++        if (rec.sub == 4 || rec.sub == 6) { // SHL/SAL
++            code.localGet(L_A); code.localGet(L_D); code.u8(0x86);
++        } else if (rec.sub == 5) { // SHR
++            code.localGet(L_A); code.localGet(L_D); code.u8(0x88);
++        } else { // SAR
++            code.localGet(L_A);
++            emitSignExtendLow(size);
++            code.localGet(L_D); code.u8(0x87);
++        }
++        code.localSet(L_C);
++        emitMaskLocal(size, L_C);
++
++        // CF = last bit shifted out.
++        if (rec.sub == 4 || rec.sub == 6) {
++            code.localGet(L_A);
++            code.i64Const((S64)wbits);
++            code.localGet(L_D);
++            code.u8(0x7D); // i64.sub
++            code.u8(0x88); // i64.shr_u
++        } else {
++            code.localGet(L_A);
++            code.localGet(L_D);
++            code.i64Const(1);
++            code.u8(0x7D); // i64.sub
++            code.u8(0x88); // i64.shr_u
++        }
++        code.i64Const(1);
++        code.u8(0x83);
++        code.localSet(L_R);
++
++        emitShiftFlagsBegin();
++        code.localGet(L_R);
++        emitOrFlagI64Nonzero(X64_CF);
++
++        // OF is defined here only for count == 1 (matching CPU64::doShift).
++        code.localGet(L_D);
++        code.i64Const(1);
++        code.u8(0x51); // i64.eq
++        code.u8(0x04); code.u8(0x40);
++        if (rec.sub == 4 || rec.sub == 6) {
++            // SHL: MSB(result) XOR CF
++            code.localGet(L_C);
++            code.i64Const((S64)sb);
++            code.u8(0x83);
++            code.i64Const(0);
++            code.u8(0x52); // i64.ne
++            code.localGet(L_R);
++            code.i64Const(0);
++            code.u8(0x52); // i64.ne
++            code.u8(0x73); // i32.xor
++            emitOrFlagI32(X64_OF);
++        } else if (rec.sub == 5) {
++            // SHR: original MSB
++            code.localGet(L_A);
++            code.i64Const((S64)sb);
++            code.u8(0x83);
++            emitOrFlagI64Nonzero(X64_OF);
++        }
++        // SAR count==1 clears OF; emitShiftFlagsBegin already cleared it.
++        code.u8(0x0B);
++
++        emitSZP(size);
++        emitFlagsEnd();
++        emitStoreRMFromC(rec.mr, size, rex, nextRip, insnsDone, exitDepth + 1);
++        code.u8(0x0B); // end count != 0
++
++        return true;
++    }
++
++    bool emitMovzxSxInstruction(const CPU64::BRec& rec) {
++        bool rex = rec.rexPresent != 0;
++        U32 srcSize = rec.sub;
++        U32 dstSize = rec.size;
++        if ((srcSize != 1 && srcSize != 2) || (dstSize != 4 && dstSize != 8)) return false;
++        emitLoadRMTo(rec.mr, srcSize, rex, L_A);
++        if (rec.kind == CPU64::BK_MOVZX) {
++            code.localGet(L_A);
++        } else {
++            code.localGet(L_A);
++            emitSignExtendLow(srcSize);
++        }
++        code.localSet(L_C);
++        if (dstSize == 4) emitMaskLocal(4, L_C);
++        emitStoreRegFromC(rec.mr.regField, dstSize, rex);
++        return true;
++    }
++
++    bool emitCdqInstruction(const CPU64::BRec& rec) {
++        if (rec.sub == 0x98) {
++            if (rec.size == 8) {
++                loadReg32(X64_RAX);
++                code.u8(0xAC); // i64.extend_i32_s
++                code.localSet(L_C);
++                emitStoreRegFromC(X64_RAX, 8, false);
++            } else {
++                loadReg32(X64_RAX);
++                code.i32Const(0xFFFF);
++                code.u8(0x71);
++                code.u8(0xAD); // i64.extend_i32_u
++                emitSignExtendLow(2);
++                code.localSet(L_C);
++                emitMaskLocal(4, L_C);
++                emitStoreRegFromC(X64_RAX, 4, false);
++            }
++        } else {
++            if (rec.size == 8) {
++                loadReg64(X64_RAX);
++                code.i64Const(63);
++                code.u8(0x87); // i64.shr_s => 0 or -1
++                code.localSet(L_C);
++                emitStoreRegFromC(X64_RDX, 8, false);
++            } else {
++                loadReg32(X64_RAX);
++                code.i32Const(31);
++                code.u8(0x75); // i32.shr_s => 0 or -1 in low 32 bits
++                code.u8(0xAD); // zero-extended, matching setU32
++                code.localSet(L_C);
++                emitStoreRegFromC(X64_RDX, 4, false);
++            }
++        }
++        return true;
++    }
++
++    bool emitCmovInstruction(const CPU64::BRec& rec) {
++        if (rec.size != 4 && rec.size != 8) return false;
++        bool rex = rec.rexPresent != 0;
++        emitLoadRMTo(rec.mr, rec.size, rex, L_A);
++        emitEvalCC(rec.sub);
++        code.u8(0x04); code.u8(0x40); // if (condition)
++        code.localGet(L_A);
++        code.localSet(L_C);
++        emitStoreRegFromC(rec.mr.regField, rec.size, rex);
++        code.u8(0x05); // else
++        if (rec.size == 4) {
++            // 32-bit CMOV zero-extends the destination even when the move is not taken.
++            loadReg32(rec.mr.regField);
++            code.u8(0xAD);
++            code.localSet(L_C);
++            emitStoreRegFromC(rec.mr.regField, 4, rex);
++        }
++        code.u8(0x0B);
++        return true;
++    }
++
++    bool emitSetccInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        if (!rec.mr.isReg) emitEA(rec.mr);
++        emitEvalCC(rec.sub);
++        code.u8(0xAD); // i64.extend_i32_u
++        code.localSet(L_C);
++        emitStoreRMFromC(rec.mr, 1, rec.rexPresent != 0, nextRip, insnsDone, exitDepth);
++        return true;
++    }
++
++    void emitSimd(U32 op) {
++        code.u8(0xFD);
++        code.uleb(op);
++    }
++
++    void emitPushXmmRegV128(U8 reg) {
++        code.localGet(L_CPU);
++        code.v128Load(off.xmm + (U32)reg * 16);
++    }
++
++    void emitI64x2MakeFromAB() {
++        code.localGet(L_A);
++        emitSimd(0x12);      // i64x2.splat
++        code.localGet(L_B);
++        emitSimd(0x1E);      // i64x2.replace_lane
++        code.u8(1);
++    }
++
++    void emitLoadXmmMemoryToAB(const CPU64::BRecipe& mr) {
++        emitEA(mr);
++        emitFastRead(8);
++        code.localSet(L_A);
++        code.localGet(L_EA);
++        code.i64Const(8);
++        code.u8(0x7C); // i64.add
++        code.localSet(L_EA);
++        emitFastRead(8);
++        code.localSet(L_B);
++    }
++
++    void emitPushXmmV128(const CPU64::BRecipe& mr) {
++        if (mr.isReg) {
++            emitPushXmmRegV128(mr.rmIndex);
++        } else {
++            emitLoadXmmMemoryToAB(mr);
++            emitI64x2MakeFromAB();
++        }
++    }
++
++    bool emitMovdInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        U32 xr = (U32)rec.mr.regField * 16;
++        bool rex = rec.rexPresent != 0;
++        if (rec.kind == CPU64::BK_MOVD_TO_XMM) {
++            if (rec.size != 4 && rec.size != 8) return false;
++            emitLoadRMTo(rec.mr, rec.size, rex, L_C);
++            code.localGet(L_CPU); code.localGet(L_C); code.i64Store(off.xmm + xr);
++            code.localGet(L_CPU); code.i64Const(0); code.i64Store(off.xmm + xr + 8);
++            return true;
++        }
++        if (rec.size != 4 && rec.size != 8) return false;
++        if (!rec.mr.isReg) emitEA(rec.mr);
++        code.localGet(L_CPU); code.i64Load(off.xmm + xr); code.localSet(L_C);
++        if (rec.size == 4) {
++            code.localGet(L_C); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_C);
++        }
++        emitStoreRMFromC(rec.mr, rec.size, rex, nextRip, insnsDone, exitDepth);
++        return true;
++    }
++
++    void emitExitBeforeInstruction(U64 insnRip, U32 insnsBefore, U32 depth) {
++        code.localGet(L_CPU); code.i64Const((S64)insnRip); code.i64Store(off.rip);
++        code.localGet(L_RAN); code.i32Const((S32)insnsBefore); code.u8(0x6A); code.localSet(L_RAN);
++        code.br(depth);
++    }
++
++    // 32-bit MUL/IMUL/DIV/IDIV (one-operand F7 forms). 64-bit division needs
++    // 128-bit division and stays on the exact C++ fallback.
++    bool emitF7MulDivInstruction(const CPU64::BRec& rec, U64 insnRip, U32 insnsBefore, U32 exitDepth) {
++        if ((rec.size != 4 && rec.size != 8) || rec.sub < 4) return false;
++        emitLoadRMTo(rec.mr, rec.size, rec.rexPresent != 0, L_B);
++
++        if ((rec.sub == 4 || rec.sub == 5) && rec.size == 8) { // MUL/IMUL r/m64
++            bool sign = rec.sub == 5;
++            loadReg64(X64_RAX); code.localSet(L_I0);
++            code.localGet(L_B); code.localSet(L_I1);
++            // Low half is ordinary wrapping multiplication.
++            code.localGet(L_I0); code.localGet(L_I1); code.u8(0x7E); code.localSet(L_C);
++
++            // Unsigned 128-bit high half using 32-bit limbs. See the shorter
++            // explanation in emitImulInstruction; this is the same recurrence.
++            code.localGet(L_I0); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_D);   // a0
++            code.localGet(L_I0); code.i64Const(32); code.u8(0x88); code.localSet(L_R);             // a1
++            code.localGet(L_I1); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_E);   // b0
++            code.localGet(L_I1); code.i64Const(32); code.u8(0x88); code.localSet(L_PN);            // b1
++            code.localGet(L_D);  code.localGet(L_PN); code.u8(0x7E); code.localSet(L_A);           // p01
++            code.localGet(L_R);  code.localGet(L_E);  code.u8(0x7E); code.localSet(L_B);           // p10
++            code.localGet(L_R);  code.localGet(L_PN); code.u8(0x7E); code.localSet(L_EA);          // p11
++            code.localGet(L_D);  code.localGet(L_E);  code.u8(0x7E); code.localSet(L_PN);          // p00
++            code.localGet(L_PN); code.i64Const(32); code.u8(0x88);
++            code.localGet(L_A); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.u8(0x7C);
++            code.localGet(L_B); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.u8(0x7C);
++            code.localSet(L_PN); // middle
++            code.localGet(L_EA);
++            code.localGet(L_A); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localGet(L_B); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localGet(L_PN); code.i64Const(32); code.u8(0x88); code.u8(0x7C);
++            code.localSet(L_EA); // unsigned high
++
++            if (sign) {
++                // signedHigh = unsignedHigh - (a<0 ? b : 0) - (b<0 ? a : 0)
++                code.localGet(L_I0); code.i64Const(0); code.u8(0x53);
++                code.u8(0x04); code.u8(0x40);
++                code.localGet(L_EA); code.localGet(L_I1); code.u8(0x7D); code.localSet(L_EA);
++                code.u8(0x0B);
++                code.localGet(L_I1); code.i64Const(0); code.u8(0x53);
++                code.u8(0x04); code.u8(0x40);
++                code.localGet(L_EA); code.localGet(L_I0); code.u8(0x7D); code.localSet(L_EA);
++                code.u8(0x0B);
++            }
++
++            emitStoreReg64FromLocal(X64_RAX, L_C);
++            emitStoreReg64FromLocal(X64_RDX, L_EA);
++
++            constexpr U32 clear = X64_CF | X64_OF;
++            code.localGet(L_RFLAGS); code.i32Const((S32)~clear); code.u8(0x71); code.localSet(L_FLG);
++            if (sign) {
++                code.localGet(L_EA);
++                code.localGet(L_C); code.i64Const(63); code.u8(0x87); // sign extension of low bit
++                code.u8(0x52);
++            } else {
++                code.localGet(L_EA); code.i64Const(0); code.u8(0x52);
++            }
++            emitOrFlagI32(X64_CF);
++            code.localGet(L_FLG); code.i32Const(X64_CF); code.u8(0x71); code.i32Const(0); code.u8(0x47);
++            emitOrFlagI32(X64_OF);
++            code.localGet(L_FLG); code.localSet(L_RFLAGS);
++            return true;
++        }
++
++        if (rec.size == 8 && (rec.sub == 6 || rec.sub == 7)) { // DIV/IDIV r/m64
++            // Most x64 divisions use the trivially widened numerator (RDX=0 for
++            // DIV, or RDX=signextend(RAX) after CQO for IDIV). Handle those in
++            // Wasm and bail to the interpreter only for a true 128-bit numerator.
++            code.localGet(L_B); code.u8(0x50); // divisor == 0
++            code.u8(0x04); code.u8(0x40);
++            emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++            code.u8(0x0B);
++
++            if (rec.sub == 6) {
++                loadReg64(X64_RDX); code.i64Const(0); code.u8(0x52); // high != 0
++                code.u8(0x04); code.u8(0x40);
++                emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++                code.u8(0x0B);
++                loadReg64(X64_RAX); code.localGet(L_B); code.u8(0x80); code.localSet(L_C); // div_u
++                loadReg64(X64_RAX); code.localGet(L_B); code.u8(0x82); code.localSet(L_R); // rem_u
++            } else {
++                loadReg64(X64_RAX); code.i64Const(63); code.u8(0x87); // signextend(RAX)
++                loadReg64(X64_RDX); code.u8(0x52); // high != signext(low)
++                code.u8(0x04); code.u8(0x40);
++                emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++                code.u8(0x0B);
++                // INT64_MIN / -1 is the only signed-overflow trap; leave all
++                // divisor -1 cases to the interpreter rather than adding a second test.
++                code.localGet(L_B); code.i64Const(-1); code.u8(0x51);
++                code.u8(0x04); code.u8(0x40);
++                emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++                code.u8(0x0B);
++                loadReg64(X64_RAX); code.localGet(L_B); code.u8(0x7F); code.localSet(L_C); // div_s
++                loadReg64(X64_RAX); code.localGet(L_B); code.u8(0x81); code.localSet(L_R); // rem_s
++            }
++            emitStoreReg64FromLocal(X64_RAX, L_C);
++            emitStoreReg64FromLocal(X64_RDX, L_R);
++            return true;
++        }
++
++        if (rec.size != 4) return false;
++
++        if (rec.sub == 4 || rec.sub == 5) { // MUL / one-operand IMUL
++            bool sign = rec.sub == 5;
++            loadReg32(X64_RAX);
++            code.u8(sign ? 0xAC : 0xAD); // extend_i32_s/u
++            if (sign) {
++                code.localGet(L_B); emitSignExtendLow(4);
++            } else {
++                code.localGet(L_B);
++            }
++            code.u8(0x7E); // i64.mul
++            code.localSet(L_C);
++
++            // RAX = low32, RDX = high32 (both zero-extended by 32-bit writes).
++            code.localGet(L_C); code.i64Const(0xFFFFFFFFLL); code.u8(0x83);
++            code.localSet(L_I0); emitStoreReg64FromLocal(X64_RAX, L_I0);
++            code.localGet(L_C); code.i64Const(32); code.u8(0x88); // i64.shr_u
++            code.i64Const(0xFFFFFFFFLL); code.u8(0x83);
++            code.localSet(L_I0); emitStoreReg64FromLocal(X64_RDX, L_I0);
++
++            // CF=OF when the unsigned high half is nonzero, or when the signed
++            // product is not representable in the low signed 32 bits.
++            constexpr U32 clear = X64_CF | X64_OF;
++            code.localGet(L_RFLAGS); code.i32Const((S32)~clear); code.u8(0x71); code.localSet(L_FLG);
++            if (sign) {
++                code.localGet(L_C);
++                code.localGet(L_C); code.i64Const(32); code.u8(0x86); code.i64Const(32); code.u8(0x87); // signextend low32
++                code.u8(0x52); // i64.ne
++            } else {
++                code.localGet(L_C); code.i64Const(32); code.u8(0x88); // high32
++                code.i64Const(0); code.u8(0x52); // i64.ne
++            }
++            emitOrFlagI32(X64_CF);
++            // OF is exactly the same predicate for MUL/IMUL.
++            if (sign) {
++                code.localGet(L_C);
++                code.localGet(L_C); code.i64Const(32); code.u8(0x86); code.i64Const(32); code.u8(0x87);
++                code.u8(0x52);
++            } else {
++                code.localGet(L_C); code.i64Const(32); code.u8(0x88);
++                code.i64Const(0); code.u8(0x52);
++            }
++            emitOrFlagI32(X64_OF);
++            code.localGet(L_FLG); code.localSet(L_RFLAGS);
++            return true;
++        }
++
++        // Divide-by-zero must stop before the instruction, exactly like fallback.
++        code.localGet(L_B); code.u8(0x50); // i64.eqz
++        code.u8(0x04); code.u8(0x40);
++        emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++        code.u8(0x0B);
++
++        // Numerator is EDX:EAX as a 64-bit bit pattern.
++        loadReg32(X64_RDX); code.u8(0xAD); // i64.extend_i32_u
++        code.i64Const(32); code.u8(0x86); // shl
++        loadReg32(X64_RAX); code.u8(0xAD);
++        code.u8(0x84); // or
++        code.localSet(L_A);
++
++        if (rec.sub == 6) { // DIV r/m32
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x80); // i64.div_u
++            code.localSet(L_C);
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x82); // i64.rem_u
++            code.localSet(L_R);
++            code.localGet(L_C); code.i64Const(0xFFFFFFFFLL); code.u8(0x56); // i64.gt_u
++            code.u8(0x04); code.u8(0x40);
++            emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++            code.u8(0x0B);
++            emitStoreReg64FromLocal(X64_RAX, L_C);
++            emitStoreReg64FromLocal(X64_RDX, L_R);
++            return true;
++        }
++
++        if (rec.sub == 7) { // IDIV r/m32
++            code.localGet(L_B); emitSignExtendLow(4); code.localSet(L_B);
++            // INT64_MIN / -1 traps in Wasm and is an x86 divide exception.
++            code.localGet(L_A); code.i64Const((S64)0x8000000000000000ULL); code.u8(0x51);
++            code.localGet(L_B); code.i64Const(-1); code.u8(0x51);
++            code.u8(0x71); // i32.and
++            code.u8(0x04); code.u8(0x40);
++            emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++            code.u8(0x0B);
++
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x7F); // i64.div_s
++            code.localSet(L_C);
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x81); // i64.rem_s
++            code.localSet(L_R);
++
++            // Quotient outside signed 32 bits is a divide exception before the insn.
++            code.localGet(L_C); code.i64Const(-2147483648LL); code.u8(0x53); // lt_s
++            code.localGet(L_C); code.i64Const(2147483647LL); code.u8(0x55); // gt_s
++            code.u8(0x72); // i32.or
++            code.u8(0x04); code.u8(0x40);
++            emitExitBeforeInstruction(insnRip, insnsBefore, exitDepth + 1);
++            code.u8(0x0B);
++
++            code.localGet(L_C); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_I0);
++            emitStoreReg64FromLocal(X64_RAX, L_I0);
++            code.localGet(L_R); code.i64Const(0xFFFFFFFFLL); code.u8(0x83); code.localSet(L_I0);
++            emitStoreReg64FromLocal(X64_RDX, L_I0);
++            return true;
++        }
++        return false;
++    }
++
++    bool emitUnaryInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        if (rec.sub != 2 && rec.sub != 3) return false;
++        bool rex = rec.rexPresent != 0;
++        emitLoadRMTo(rec.mr, rec.size, rex, L_B);
++        if (rec.sub == 2) { // NOT, no flags
++            code.localGet(L_B); code.i64Const(-1); code.u8(0x85); // i64.xor
++            code.localSet(L_C);
++            emitMaskLocal(rec.size, L_C);
++        } else { // NEG
++            code.i64Const(0); code.localSet(L_A);
++            code.localGet(L_A); code.localGet(L_B); code.u8(0x7D); // i64.sub
++            code.localSet(L_C);
++            emitMaskLocal(rec.size, L_C);
++            emitFlagsBegin();
++            emitFlagsSubBody(rec.size);
++            emitFlagsEnd();
++        }
++        emitStoreRMFromC(rec.mr, rec.size, rex, nextRip, insnsDone, exitDepth);
++        return true;
++    }
++
++    bool emitMov128Instruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        U32 xr = (U32)rec.mr.regField * 16;
++        U32 xm = (U32)rec.mr.rmIndex * 16;
++        if (rec.kind == CPU64::BK_MOV128_LD) {
++            if (rec.mr.isReg) {
++                code.localGet(L_CPU); code.localGet(L_CPU); code.i64Load(off.xmm + xm);     code.i64Store(off.xmm + xr);
++                code.localGet(L_CPU); code.localGet(L_CPU); code.i64Load(off.xmm + xm + 8); code.i64Store(off.xmm + xr + 8);
++            } else {
++                emitEA(rec.mr);
++                emitFastRead(8);
++                code.localSet(L_A);
++                code.localGet(L_EA); code.i64Const(8); code.u8(0x7C); code.localSet(L_EA);
++                emitFastRead(8);
++                code.localSet(L_B);
++                code.localGet(L_CPU); code.localGet(L_A); code.i64Store(off.xmm + xr);
++                code.localGet(L_CPU); code.localGet(L_B); code.i64Store(off.xmm + xr + 8);
++            }
++        } else {
++            if (rec.mr.isReg) {
++                code.localGet(L_CPU); code.localGet(L_CPU); code.i64Load(off.xmm + xr);     code.i64Store(off.xmm + xm);
++                code.localGet(L_CPU); code.localGet(L_CPU); code.i64Load(off.xmm + xr + 8); code.i64Store(off.xmm + xm + 8);
++            } else {
++                emitEA(rec.mr);
++                code.localGet(L_CPU); code.i64Load(off.xmm + xr); code.localSet(L_A);
++                emitFastWrite(8, nextRip, insnsDone, exitDepth);
++                code.localGet(L_EA); code.i64Const(8); code.u8(0x7C); code.localSet(L_EA);
++                code.localGet(L_CPU); code.i64Load(off.xmm + xr + 8); code.localSet(L_A);
++                emitFastWrite(8, nextRip, insnsDone, exitDepth);
++            }
++        }
++        return true;
++    }
++
++    bool emitUcomisInstruction(const CPU64::BRec& rec) {
++        bool isDouble = (rec.kind == CPU64::BK_UCOMISD);
++        if (rec.mr.isReg) {
++            code.localGet(L_CPU);
++            if (isDouble) code.f64Load(off.xmm + (U32)rec.mr.rmIndex * 16);
++            else code.f32Load(off.xmm + (U32)rec.mr.rmIndex * 16);
++        } else {
++            emitEA(rec.mr);
++            emitFastRead(isDouble ? 8 : 4);
++            code.u8(isDouble ? 0xBF : 0xBE); // reinterpret bits
++        }
++        code.localSet(isDouble ? L_D1 : L_F1);
++        code.localGet(L_CPU);
++        if (isDouble) code.f64Load(off.xmm + (U32)rec.mr.regField * 16);
++        else code.f32Load(off.xmm + (U32)rec.mr.regField * 16);
++        code.localSet(isDouble ? L_D0 : L_F0);
++
++        U32 a = isDouble ? L_D0 : L_F0;
++        U32 b = isDouble ? L_D1 : L_F1;
++        U8 ne = isDouble ? 0x62 : 0x5C;
++        U8 eq = isDouble ? 0x61 : 0x5B;
++        U8 lt = isDouble ? 0x63 : 0x5D;
++        emitFlagsBegin();
++        code.localGet(a); code.localGet(a); code.u8(ne);
++        code.localGet(b); code.localGet(b); code.u8(ne);
++        code.u8(0x72); // i32.or => unordered
++        code.u8(0x04); code.u8(0x40);
++        emitOrFlagsConst(X64_ZF | X64_PF | X64_CF);
++        code.u8(0x05);
++        code.localGet(a); code.localGet(b); code.u8(lt);
++        code.u8(0x04); code.u8(0x40);
++        emitOrFlagsConst(X64_CF);
++        code.u8(0x05);
++        code.localGet(a); code.localGet(b); code.u8(eq);
++        code.u8(0x04); code.u8(0x40);
++        emitOrFlagsConst(X64_ZF);
++        code.u8(0x0B);
++        code.u8(0x0B);
++        code.u8(0x0B);
++        emitFlagsEnd();
++        return true;
++    }
++
++
++    // Load scalar XMM/GMEM source into L_F1/L_D1 as f32/f64.
++    void emitLoadScalarSource(const CPU64::BRecipe& mr, bool isDouble) {
++        if (mr.isReg) {
++            code.localGet(L_CPU);
++            if (isDouble) code.f64Load(off.xmm + (U32)mr.rmIndex * 16);
++            else code.f32Load(off.xmm + (U32)mr.rmIndex * 16);
++        } else {
++            emitEA(mr);
++            emitFastRead(isDouble ? 8 : 4);
++            code.u8(isDouble ? 0xBF : 0xBE); // reinterpret integer bits as fp
++        }
++        code.localSet(isDouble ? L_D1 : L_F1);
++    }
++
++    void emitStoreScalarResult(U8 xmmReg, bool isDouble) {
++        code.localGet(L_CPU);
++        code.localGet(isDouble ? L_D0 : L_F0);
++        if (isDouble) code.f64Store(off.xmm + (U32)xmmReg * 16);
++        else code.f32Store(off.xmm + (U32)xmmReg * 16);
++    }
++
++    bool emitMovScalarInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
++        bool isDouble = (rec.kind == CPU64::BK_MOVSD_LD || rec.kind == CPU64::BK_MOVSD_ST);
++        bool isLoad = (rec.kind == CPU64::BK_MOVSS_LD || rec.kind == CPU64::BK_MOVSD_LD);
++        U32 xr = (U32)rec.mr.regField * 16;
++        U32 xm = (U32)rec.mr.rmIndex * 16;
++        if (isLoad) {
++            if (rec.mr.isReg) {
++                // Register-form MOVSS/MOVSD copies only the low scalar and
++                // preserves the rest of the destination XMM register.
++                code.localGet(L_CPU); code.localGet(L_CPU);
++                if (isDouble) code.i64Load(off.xmm + xm);
++                else code.i32Load(off.xmm + xm);
++                if (isDouble) code.i64Store(off.xmm + xr);
++                else code.i32Store(off.xmm + xr);
++            } else {
++                emitEA(rec.mr);
++                emitFastRead(isDouble ? 8 : 4);
++                if (!isDouble) code.u8(0xAD); // zero-extend the 32-bit scalar
++                code.localSet(L_A);
++                code.localGet(L_CPU); code.localGet(L_A); code.i64Store(off.xmm + xr);
++                code.localGet(L_CPU); code.i64Const(0); code.i64Store(off.xmm + xr + 8);
++            }
++        } else {
++            if (rec.mr.isReg) {
++                code.localGet(L_CPU); code.localGet(L_CPU);
++                if (isDouble) code.i64Load(off.xmm + xr);
++                else code.i32Load(off.xmm + xr);
++                if (isDouble) code.i64Store(off.xmm + xm);
++                else code.i32Store(off.xmm + xm);
++            } else {
++                emitEA(rec.mr);
++                code.localGet(L_CPU);
++                if (isDouble) {
++                    code.i64Load(off.xmm + xr);
++                    code.localSet(L_A);
++                } else {
++                    code.i32Load(off.xmm + xr);
++                    code.localSet(L_T32);
++                }
++                emitFastWrite(isDouble ? 8 : 4, nextRip, insnsDone, exitDepth);
++            }
++        }
++        return true;
++    }
++
++    bool emitFpScalarInstruction(const CPU64::BRec& rec) {
++        bool isDouble = (rec.kind == CPU64::BK_FP_SD);
++        emitLoadScalarSource(rec.mr, isDouble);
++        code.localGet(L_CPU);
++        if (isDouble) code.f64Load(off.xmm + (U32)rec.mr.regField * 16);
++        else code.f32Load(off.xmm + (U32)rec.mr.regField * 16);
++        code.localSet(isDouble ? L_D0 : L_F0);
++
++        U32 a = isDouble ? L_D0 : L_F0;
++        U32 b = isDouble ? L_D1 : L_F1;
++        U8 add = isDouble ? 0xA0 : 0x92;
++        U8 mul = isDouble ? 0xA2 : 0x94;
++        U8 sub = isDouble ? 0xA1 : 0x93;
++        U8 div = isDouble ? 0xA3 : 0x95;
++        U8 sqrt = isDouble ? 0x9F : 0x91;
++        U8 lt = isDouble ? 0x63 : 0x5D;
++        U8 gt = isDouble ? 0x64 : 0x5E;
++        switch (rec.sub) {
++        case 0x58: code.localGet(a); code.localGet(b); code.u8(add); break;
++        case 0x59: code.localGet(a); code.localGet(b); code.u8(mul); break;
++        case 0x5C: code.localGet(a); code.localGet(b); code.u8(sub); break;
++        case 0x5E: code.localGet(a); code.localGet(b); code.u8(div); break;
++        case 0x51: code.localGet(b); code.u8(sqrt); break;
++        case 0x5D: // executor semantics: a < b ? a : b
++            code.localGet(a); code.localGet(b);
++            code.localGet(a); code.localGet(b); code.u8(lt);
++            code.u8(0x1B); // select
++            break;
++        case 0x5F: // executor semantics: a > b ? a : b
++            code.localGet(a); code.localGet(b);
++            code.localGet(a); code.localGet(b); code.u8(gt);
++            code.u8(0x1B);
++            break;
++        default: return false;
++        }
++        code.localSet(isDouble ? L_D0 : L_F0);
++        emitStoreScalarResult(rec.mr.regField, isDouble);
++        return true;
++    }
++
++    bool emitCvtScalarInstruction(const CPU64::BRec& rec) {
++        if (rec.kind == CPU64::BK_CVTSS_SD) {
++            emitLoadScalarSource(rec.mr, rec.sub != 0);
++            if (rec.sub == 0) { // CVTSS2SD
++                code.localGet(L_F1); code.u8(0xBB); // f64.promote_f32
++                code.localSet(L_D0);
++                emitStoreScalarResult(rec.mr.regField, true);
++            } else { // CVTSD2SS
++                code.localGet(L_D1); code.u8(0xB6); // f32.demote_f64
++                code.localSet(L_F0);
++                emitStoreScalarResult(rec.mr.regField, false);
++            }
++            return true;
++        }
++        if (rec.kind == CPU64::BK_CVTSI_FP) {
++            emitLoadRMTo(rec.mr, rec.size, rec.rexPresent != 0, L_A);
++            code.localGet(L_A);
++            if (rec.size == 4) emitSignExtendLow(4);
++            if (rec.sub == 0) { // CVTSI2SS
++                code.u8(0xB4); // f32.convert_i64_s
++                code.localSet(L_F0);
++                emitStoreScalarResult(rec.mr.regField, false);
++            } else { // CVTSI2SD
++                code.u8(0xB9); // f64.convert_i64_s
++                code.localSet(L_D0);
++                emitStoreScalarResult(rec.mr.regField, true);
++            }
++            return true;
++        }
++        if (rec.kind == CPU64::BK_CVTFP_SI) {
++            emitLoadScalarSource(rec.mr, rec.sub != 0);
++            bool out64 = (rec.size == 8);
++            // Promote f32 once for exact C++ comparisons against the double bounds.
++            if (rec.sub == 0) { code.localGet(L_F1); code.u8(0xBB); code.localSet(L_D1); }
++            // invalid = isnan(v) || v >= 2^bits || v < -2^bits
++            code.localGet(L_D1); code.localGet(L_D1); code.u8(0x62); // f64.ne = NaN
++            code.localGet(L_D1); code.f64Const(out64 ? 9223372036854775808.0 : 2147483648.0); code.u8(0x66); // f64.ge
++            code.u8(0x72);
++            code.localGet(L_D1); code.f64Const(out64 ? -9223372036854775808.0 : -2147483648.0); code.u8(0x65); // f64.lt
++            code.u8(0x72);
++            code.u8(0x04); code.u8(out64 ? 0x7E : 0x7F); // if result i64/i32
++            if (out64) code.i64Const((S64)0x8000000000000000ULL);
++            else code.i32Const((S32)0x80000000U);
++            code.u8(0x05);
++            if (rec.sub == 0) {
++                code.localGet(L_F1);
++                code.u8(out64 ? 0xAE : 0xA8); // i64/i32.trunc_f32_s
++            } else {
++                code.localGet(L_D1);
++                code.u8(out64 ? 0xB0 : 0xAA); // i64/i32.trunc_f64_s
++            }
++            code.u8(0x0B);
++            if (out64) {
++                code.localSet(L_C);
++                emitStoreRegFromC(rec.mr.regField, 8, rec.rexPresent != 0);
++            } else {
++                code.u8(0xAD); // zero-extend like setU32
++                code.localSet(L_C);
++                emitStoreRegFromC(rec.mr.regField, 4, rec.rexPresent != 0);
++            }
++            return true;
++        }
++        return false;
++    }
++
 +    // Emit jump to targetRip: if target is inside trace (and budget remains),
 +    // branch to $dispatch; otherwise store targetRip and exit trace.
 +    void emitBranchTo(U64 targetRip, U32 insnsDone,
@@ -2596,7 +4182,89 @@ index 00000000..52301273
 +        code.localGet(L_CPU);
 +        code.i64Const((S64)targetRip);
 +        code.i64Store(off.rip);
++
++        // Cross-trace chaining: if the target block already has a compiled
++        // trace, tail-enter it through wasmTable instead of returning to the
++        // host block dispatcher. jitChainDepth bounds cyclic chains; each callee
++        // still has its own instruction limit, so depth 16 can never run away.
++        code.localGet(L_CPU); code.i64Const((S64)targetRip); code.call(IMP_LOOKUP); code.localSet(L_T32);
++        code.localGet(L_T32);
++        code.u8(0x04); code.u8(0x40); // if slot != 0
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(16); code.u8(0x49); // i32.lt_u
++        code.u8(0x04); code.u8(0x40); // if depth < 8
++        code.localGet(L_CPU);
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(1); code.u8(0x6A); // add
++        code.i32Store(off.jitChainDepth);
++        code.localGet(L_CPU);
++        for (U32 r = 0; r < 16; r++) loadReg64((U8)r);
++        code.localGet(L_RFLAGS);
++        code.localGet(L_T32); code.callIndirect(0);
++        code.localGet(L_RAN); code.u8(0x6A); code.localSet(L_RAN); // ran += child
++        code.localGet(L_CPU);
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(1); code.u8(0x6B); // sub
++        code.i32Store(off.jitChainDepth);
++        code.localGet(L_RAN);
++        code.u8(0x0F); // return ran + child; bypass stale epilogue writeback
++        code.u8(0x0B); // end depth if
++        code.u8(0x0B); // end slot if
 +        code.br(exitDepth);
++    }
++
++    // Dynamic branch for RET. L_A holds the target RIP. If that target is one
++    // of the blocks already in this trace, dispatch to it directly; otherwise
++    // exit to the host block cache. This is not a call-stack prediction that
++    // can be wrong: the target RIP itself fully determines the next block, so
++    // any match is exact.
++    void emitDynamicBranchToLocal(U32 targetLocal,
++                             const std::unordered_map<U64, U32>& ripToIdx,
++                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth) {
++        code.localGet(L_RAN); code.i32Const((S32)insnsDone); code.u8(0x6A); code.localSet(L_RAN);
++        for (const auto& it : ripToIdx) {
++            code.localGet(targetLocal); code.i64Const((S64)it.first); code.u8(0x51); // i64.eq
++            code.u8(0x04); code.u8(0x40); // if target == this block
++            code.localGet(L_RAN); code.i32Const(4096); code.u8(0x49); // i32.lt_u
++            code.u8(0x04); code.u8(0x40); // if ran < limit
++            code.i32Const((S32)it.second); code.localSet(L_PC);
++            code.br(dispatchDepth + 2);
++            code.u8(0x0B); // end ran if
++            code.u8(0x0B); // end target if
++        }
++        code.localGet(L_CPU); code.localGet(targetLocal); code.i64Store(off.rip);
++
++        // Same cross-trace chaining as direct exits, with the target RIP held
++        // in a local rather than known at compile time.
++        code.localGet(L_CPU); code.localGet(targetLocal); code.call(IMP_LOOKUP); code.localSet(L_T32);
++        code.localGet(L_T32);
++        code.u8(0x04); code.u8(0x40);
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(16); code.u8(0x49);
++        code.u8(0x04); code.u8(0x40);
++        code.localGet(L_CPU);
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(1); code.u8(0x6A);
++        code.i32Store(off.jitChainDepth);
++        code.localGet(L_CPU);
++        for (U32 r = 0; r < 16; r++) loadReg64((U8)r);
++        code.localGet(L_RFLAGS);
++        code.localGet(L_T32); code.callIndirect(0);
++        code.localGet(L_RAN); code.u8(0x6A); code.localSet(L_RAN);
++        code.localGet(L_CPU);
++        code.localGet(L_CPU); code.i32Load(off.jitChainDepth);
++        code.i32Const(1); code.u8(0x6B);
++        code.i32Store(off.jitChainDepth);
++        code.localGet(L_RAN);
++        code.u8(0x0F);
++        code.u8(0x0B);
++        code.u8(0x0B);
++        code.br(exitDepth);
++    }
++
++    void emitDynamicBranchTo(const std::unordered_map<U64, U32>& ripToIdx,
++                             U32 insnsDone, U32 dispatchDepth, U32 exitDepth) {
++        emitDynamicBranchToLocal(L_A, ripToIdx, insnsDone, dispatchDepth, exitDepth);
 +    }
 +    };
 +
@@ -2624,36 +4292,54 @@ index 00000000..52301273
 +        ripToIdx[entry.startRip] = 0;
 +        totalRecs += entry.n;
 +
-+        for (U32 qi = 0; qi < blocks.size() && blocks.size() < MAX_TRACE_BLOCKS; qi++) {
-+            CPU64::BBlock* blk = blocks[qi];
-+            // Follow known successor RIPs (nextRip0, nextRip1, endRip, and direct JCC/JMP targets)
-+            U64 cands[4] = { blk->nextRip0, blk->nextRip1, 0, 0 };
++        auto addCandidates = [&](CPU64::BBlock* blk, auto&& addCandidatesRef) -> void {
++            if (blocks.size() >= MAX_TRACE_BLOCKS) return;
++            U64 raw[4] = { blk->nextRip0, blk->nextRip1, 0, 0 };
 +            if (blk->n > 0) {
 +                const CPU64::BRec& last = cpu->blockArena[blk->recOff + blk->n - 1];
 +                if (last.kind == CPU64::BK_JCC8) {
 +                    U64 fall = blk->startRip + last.offFromStart + last.len;
-+                    cands[2] = fall;
-+                    cands[3] = fall + (U64)(S64)last.jccDelta;
++                    raw[2] = fall;
++                    raw[3] = fall + (U64)(S64)last.jccDelta;
 +                } else if (last.kind == CPU64::BK_JMP) {
-+                    cands[2] = blk->startRip + last.offFromStart + last.len + (U64)(S64)last.jccDelta;
++                    raw[2] = blk->startRip + last.offFromStart + last.len + (U64)(S64)last.jccDelta;
++                } else if (last.kind == CPU64::BK_CALL) {
++                    U64 fall = blk->startRip + last.offFromStart + last.len;
++                    raw[2] = fall + (U64)(S64)last.jccDelta; // callee
++                    raw[3] = fall;                            // return edge
 +                } else if (last.kind < CPU64::BK_CALL) {
-+                    cands[2] = blk->endRip;
++                    raw[2] = blk->endRip;
 +                }
 +            }
-+            for (U64 tr : cands) {
++            CPU64::BBlock* cands[4];
++            U32 nc = 0;
++            for (U64 tr : raw) {
 +                if (!tr || ripToIdx.count(tr)) continue;
-+                if (blocks.size() >= MAX_TRACE_BLOCKS) break;
 +                CPU64::BBlock* nb = lookupCached(tr);
 +                if (!nb || nb->n == 0 || totalRecs + nb->n > MAX_TRACE_RECS) continue;
-+                // Keep trace within the same 2 code pages as entry for trivial SMC checks,
-+                // OR allow any page (since wGen == 0 in steady state and blockPageGen check
-+                // runs on every wGen bump — if wGen ever bumps we invalidate all JIT fns).
++                bool dup = false;
++                for (U32 ci = 0; ci < nc; ci++) if (cands[ci] == nb) { dup = true; break; }
++                if (!dup && nc < 4) cands[nc++] = nb;
++            }
++            // Depth-first hottest-first traces. The previous breadth-first walk
++            // filled the small block budget with both sides of nearby branches,
++            // so the actually executed path often left the trace after only a
++            // few blocks. execCount is a useful pre-JIT hotness signal.
++            std::sort(cands, cands + nc, [](CPU64::BBlock* a, CPU64::BBlock* b) {
++                return a->execCount > b->execCount;
++            });
++            for (U32 ci = 0; ci < nc && blocks.size() < MAX_TRACE_BLOCKS; ci++) {
++                CPU64::BBlock* nb = cands[ci];
++                if (ripToIdx.count(nb->startRip) || totalRecs + nb->n > MAX_TRACE_RECS) continue;
 +                U32 idx = (U32)blocks.size();
 +                ripToIdx[nb->startRip] = idx;
 +                blocks.push_back(nb);
 +                totalRecs += nb->n;
++                addCandidatesRef(nb, addCandidatesRef);
++                if (blocks.size() >= MAX_TRACE_BLOCKS || totalRecs >= MAX_TRACE_RECS) return;
 +            }
-+        }
++        };
++        addCandidates(&entry, addCandidates);
 +
 +        // 2. Compute exact CPU64 field byte offsets dynamically.
 +        TraceEmitter em;
@@ -2667,10 +4353,161 @@ index 00000000..52301273
 +        em.off.fastWriteTlb = (U32)((uintptr_t)&cpu->fastWriteTlb[0] - (uintptr_t)cpu);
 +        em.off.tlbStride    = (U32)sizeof(CPU64::FastTlb);
 +        em.off.tlbDataOff   = (U32)((uintptr_t)&cpu->fastReadTlb[0].data - (uintptr_t)&cpu->fastReadTlb[0]);
++        em.off.jitChainDepth = (U32)((uintptr_t)&cpu->jitChainDepth - (uintptr_t)cpu);
++
++        // Conservative post-branch flag liveness. A CMP/TEST+Jcc fusion may
++        // skip materializing rflags only when every reachable path overwrites
++        // the arithmetic flags before anyone can read them. External edges,
++        // calls, cycles, and unknown records are all treated as live: trace
++        // exit must never expose stale flags to the interpreter or another JIT.
++        auto recReadsFlags = [](const CPU64::BRec& r) -> bool {
++            switch (r.kind) {
++            case CPU64::BK_JCC8:
++            case CPU64::BK_CMOV:
++            case CPU64::BK_SETCC:
++                return true;
++            case CPU64::BK_ALU_RM_R:
++            case CPU64::BK_ALU_R_RM:
++            case CPU64::BK_ALU_RM_IMM:
++                return r.sub == 2 || r.sub == 3; // ADC/SBB consume CF
++            case CPU64::BK_SHIFT_IMM:
++            case CPU64::BK_SHIFT_CL:
++                return r.sub == 2 || r.sub == 3; // RCR/RCL consume CF
++            case CPU64::BK_MOV_RM_R:
++            case CPU64::BK_MOV_R_RM:
++            case CPU64::BK_MOV_R_R:
++            case CPU64::BK_MOV_R_MEM32:
++            case CPU64::BK_MOV_R_MEM64:
++            case CPU64::BK_MOV_MEM32_R:
++            case CPU64::BK_MOV_MEM64_R:
++            case CPU64::BK_LEA:
++            case CPU64::BK_MOV_RM_IMM:
++            case CPU64::BK_MOV_R_IMM:
++            case CPU64::BK_PUSH:
++            case CPU64::BK_POP:
++            case CPU64::BK_MOVZX:
++            case CPU64::BK_MOVSX:
++            case CPU64::BK_MOVSXD:
++            case CPU64::BK_PUSH_RM:
++            case CPU64::BK_NOP:
++            case CPU64::BK_MOV128_LD:
++            case CPU64::BK_MOV128_ST:
++            case CPU64::BK_PLOGIC:
++            case CPU64::BK_PCMPEQ:
++            case CPU64::BK_PMOVMSKB:
++            case CPU64::BK_MOVSS_LD:
++            case CPU64::BK_MOVSS_ST:
++            case CPU64::BK_MOVSD_LD:
++            case CPU64::BK_MOVSD_ST:
++            case CPU64::BK_FP_SS:
++            case CPU64::BK_FP_SD:
++            case CPU64::BK_CVTSS_SD:
++            case CPU64::BK_CVTSI_FP:
++            case CPU64::BK_CVTFP_SI:
++            case CPU64::BK_CVTPS_DQ:
++            case CPU64::BK_CVTPS_PD:
++            case CPU64::BK_MOVD_TO_XMM:
++            case CPU64::BK_MOVD_FROM_XMM:
++            case CPU64::BK_MOVQ_XMM_LD:
++            case CPU64::BK_FP_PS:
++            case CPU64::BK_SHUFPS:
++            case CPU64::BK_CDQ:
++            case CPU64::BK_INCDEC:
++            case CPU64::BK_IMUL_R_RM:
++            case CPU64::BK_F7_MULDIV:
++            case CPU64::BK_UNARY:
++                return false;
++            default:
++                return true;
++            }
++        };
++        auto recKillsFlags = [](const CPU64::BRec& r) -> bool {
++            if (r.kind == CPU64::BK_ALU_RM_R || r.kind == CPU64::BK_ALU_R_RM ||
++                r.kind == CPU64::BK_ALU_RM_IMM || r.kind == CPU64::BK_TEST_RM_R ||
++                r.kind == CPU64::BK_TEST_RM_IMM || r.kind == CPU64::BK_UCOMISS ||
++                r.kind == CPU64::BK_UCOMISD) return true;
++            if (r.kind == CPU64::BK_UNARY && r.sub == 3) return true; // NEG
++            return false;
++        };
++        std::function<bool(const CPU64::BBlock*, std::unordered_map<const CPU64::BBlock*, U8>&)> scanBlockFlagsLive =
++            [&](const CPU64::BBlock* sb, std::unordered_map<const CPU64::BBlock*, U8>& visiting) -> bool {
++            if (visiting[sb]) return true;
++            visiting[sb] = 1;
++            const CPU64::BRec* sr = &cpu->blockArena[sb->recOff];
++            for (U16 ri = 0; ri < sb->n; ri++) {
++                if (recReadsFlags(sr[ri])) return true;
++                if (recKillsFlags(sr[ri])) return false;
++            }
++            if (!sb->n) return true;
++            const CPU64::BRec& last = sr[sb->n - 1];
++            U64 targets[2] = {0, 0};
++            int nt = 0;
++            if (last.kind == CPU64::BK_JCC8) {
++                U64 fall = sb->startRip + last.offFromStart + last.len;
++                targets[nt++] = fall + (U64)(S64)last.jccDelta;
++                targets[nt++] = fall;
++            } else if (last.kind == CPU64::BK_JMP) {
++                U64 fall = sb->startRip + last.offFromStart + last.len;
++                targets[nt++] = fall + (U64)(S64)last.jccDelta;
++            } else if (last.kind < CPU64::BK_CALL) {
++                targets[nt++] = sb->endRip;
++            } else {
++                return true; // calls, returns, and indirect control flow are opaque
++            }
++            for (int ti = 0; ti < nt; ti++) {
++                const CPU64::BBlock* nb = lookupCached(targets[ti]);
++                if (!nb) return true;
++                if (scanBlockFlagsLive(nb, visiting)) return true;
++            }
++            return false;
++        };
++        auto flagsDeadAfterBranch = [&](U64 takenRip, U64 fallRip) -> bool {
++            for (U64 target : {takenRip, fallRip}) {
++                const CPU64::BBlock* nb = lookupCached(target);
++                if (!nb) return false;
++                std::unordered_map<const CPU64::BBlock*, U8> visiting;
++                if (scanBlockFlagsLive(nb, visiting)) return false;
++            }
++            return true;
++        };
++        auto flagsDeadAfterAlu = [&](const CPU64::BBlock& blk, U16 insnIdx) -> bool {
++            const CPU64::BRec* br = &cpu->blockArena[blk.recOff];
++            for (U16 ri = insnIdx + 1; ri < blk.n; ri++) {
++                if (recReadsFlags(br[ri])) return false;
++                if (recKillsFlags(br[ri])) return true;
++            }
++            if (!blk.n) return false;
++            const CPU64::BRec& last = br[blk.n - 1];
++            U64 targets[2] = {0, 0};
++            int nt = 0;
++            if (last.kind == CPU64::BK_JCC8) {
++                U64 fall = blk.startRip + last.offFromStart + last.len;
++                targets[nt++] = fall + (U64)(S64)last.jccDelta;
++                targets[nt++] = fall;
++            } else if (last.kind == CPU64::BK_JMP) {
++                U64 fall = blk.startRip + last.offFromStart + last.len;
++                targets[nt++] = fall + (U64)(S64)last.jccDelta;
++            } else if (last.kind < CPU64::BK_CALL) {
++                targets[nt++] = blk.endRip;
++            } else {
++                return false;
++            }
++            for (int ti = 0; ti < nt; ti++) {
++                const CPU64::BBlock* nb = lookupCached(targets[ti]);
++                if (!nb) return false;
++                std::unordered_map<const CPU64::BBlock*, U8> visiting;
++                if (scanBlockFlagsLive(nb, visiting)) return false;
++            }
++            return true;
++        };
 +
 +        // 3. Emit function body for `run(cpu: i32) -> i32`.
 +        const U32 N = (U32)blocks.size();
 +        WBuf& c = em.code;
++
++        // GPRs/rflags arrive as function parameters. Cross-trace chained calls
++        // pass them directly, so memory would be stale here and must NOT be read.
++        em.emitInvalidateTlbCache();
 +
 +        // Open outer $exit block, $dispatch loop, and N nested $b_k blocks
 +        c.u8(0x02); c.u8(0x40); // block $exit
@@ -2697,6 +4534,33 @@ index 00000000..52301273
 +                U32 done = (U32)i + 1;
 +                U32 size = rec.size;
 +                bool handled = true;
++
++                bool fusedBranch = false;
++                if (i + 1 < b.n && recs[i + 1].kind == CPU64::BK_JCC8 &&
++                    ((rec.sub == 7 && (rec.kind == CPU64::BK_ALU_RM_R || rec.kind == CPU64::BK_ALU_R_RM || rec.kind == CPU64::BK_ALU_RM_IMM)) ||
++                     rec.kind == CPU64::BK_TEST_RM_R || rec.kind == CPU64::BK_TEST_RM_IMM)) {
++                    const CPU64::BRec& jrec = recs[i + 1];
++                    U64 jinsnRip0 = b.startRip + jrec.offFromStart;
++                    U64 jnextRip0 = jinsnRip0 + jrec.len;
++                    U64 takenRip0 = jnextRip0 + (U64)(S64)jrec.jccDelta;
++                    if (flagsDeadAfterBranch(takenRip0, jnextRip0) &&
++                        em.emitFusedBranchCondition(rec, jrec.sub)) {
++                        U64 jinsnRip = jinsnRip0;
++                        U64 jnextRip = jnextRip0;
++                        U64 takenRip = takenRip0;
++                        g_jitFusedBranches.fetch_add(1, std::memory_order_relaxed);
++                        U32 jdone = done + 1;
++                        c.u8(0x04); c.u8(0x40); // if (taken)
++                        em.emitBranchTo(takenRip, jdone, ripToIdx, dispatchDepth + 1, exitDepth + 1);
++                        c.u8(0x05); // else
++                        em.emitBranchTo(jnextRip, jdone, ripToIdx, dispatchDepth + 1, exitDepth + 1);
++                        c.u8(0x0B); // end if
++                        endedWithTerm = true;
++                        fusedBranch = true;
++                        i++; // consume the Jcc
++                    }
++                }
++                if (fusedBranch) continue;
 +
 +                switch (rec.kind) {
 +                case CPU64::BK_NOP:
@@ -2762,45 +4626,32 @@ index 00000000..52301273
 +                    break;
 +
 +                case CPU64::BK_MOV_R_RM:
-+                    if (size == 4 || size == 8) {
-+                        if (rec.mr.isReg) {
-+                            if (size == 4) { em.loadReg32(rec.mr.rmIndex); em.storeReg32ZeroExt(rec.mr.regField); }
-+                            else { em.storeReg64Begin(rec.mr.regField); em.loadReg64(rec.mr.rmIndex); em.storeReg64End(rec.mr.regField); }
-+                        } else {
-+                            em.emitEA(rec.mr);
-+                            if (size == 4) { em.emitFastRead(4); em.storeReg32ZeroExt(rec.mr.regField); }
-+                            else { em.storeReg64Begin(rec.mr.regField); em.emitFastRead(8); em.storeReg64End(rec.mr.regField); }
-+                        }
++                    if (size == 1 || size == 2 || size == 4 || size == 8) {
++                        if (!rec.mr.isReg) em.emitEA(rec.mr);
++                        em.emitLoadRMTo(rec.mr, size, rec.rexPresent != 0, L_C);
++                        em.emitStoreRegFromC(rec.mr.regField, size, rec.rexPresent != 0);
 +                    } else {
 +                        handled = false;
 +                    }
 +                    break;
 +
 +                case CPU64::BK_MOV_RM_R:
-+                    if (size == 4 || size == 8) {
-+                        if (rec.mr.isReg) {
-+                            if (size == 4) { em.loadReg32(rec.mr.regField); em.storeReg32ZeroExt(rec.mr.rmIndex); }
-+                            else { em.storeReg64Begin(rec.mr.rmIndex); em.loadReg64(rec.mr.regField); em.storeReg64End(rec.mr.rmIndex); }
-+                        } else {
-+                            em.emitEA(rec.mr);
-+                            if (size == 4) { em.loadReg32(rec.mr.regField); c.localSet(L_T32); em.emitFastWrite(4, nextRip, done, exitDepth); }
-+                            else { em.loadReg64(rec.mr.regField); c.localSet(L_A); em.emitFastWrite(8, nextRip, done, exitDepth); }
-+                        }
++                    if (size == 1 || size == 2 || size == 4 || size == 8) {
++                        if (!rec.mr.isReg) em.emitEA(rec.mr);
++                        em.emitLoadReg(rec.mr.regField, size, rec.rexPresent != 0);
++                        c.localSet(L_C);
++                        em.emitStoreRMFromC(rec.mr, size, rec.rexPresent != 0, nextRip, done, exitDepth);
 +                    } else {
 +                        handled = false;
 +                    }
 +                    break;
 +
 +                case CPU64::BK_MOV_RM_IMM:
-+                    if (size == 4 || size == 8) {
-+                        if (rec.mr.isReg) {
-+                            if (size == 4) { c.i32Const((S32)(U32)rec.imm); em.storeReg32ZeroExt(rec.mr.rmIndex); }
-+                            else { em.storeReg64Begin(rec.mr.rmIndex); c.i64Const((S64)rec.imm); em.storeReg64End(rec.mr.rmIndex); }
-+                        } else {
-+                            em.emitEA(rec.mr);
-+                            if (size == 4) { c.i32Const((S32)(U32)rec.imm); c.localSet(L_T32); em.emitFastWrite(4, nextRip, done, exitDepth); }
-+                            else { c.i64Const((S64)rec.imm); c.localSet(L_A); em.emitFastWrite(8, nextRip, done, exitDepth); }
-+                        }
++                    if (size == 1 || size == 2 || size == 4 || size == 8) {
++                        if (!rec.mr.isReg) em.emitEA(rec.mr);
++                        c.i64Const((S64)rec.imm);
++                        c.localSet(L_C);
++                        em.emitStoreRMFromC(rec.mr, size, rec.rexPresent != 0, nextRip, done, exitDepth);
 +                    } else {
 +                        handled = false;
 +                    }
@@ -2848,6 +4699,49 @@ index 00000000..52301273
 +                    }
 +                    break;
 +
++                case CPU64::BK_ALU_RM_R:
++                case CPU64::BK_ALU_R_RM:
++                case CPU64::BK_ALU_RM_IMM:
++                    if (!em.emitAluInstruction(rec, nextRip, done, exitDepth, flagsDeadAfterAlu(b, i))) handled = false;
++                    break;
++
++                case CPU64::BK_IMUL_R_RM:
++                    if (!em.emitImulInstruction(rec)) handled = false;
++                    break;
++
++                case CPU64::BK_TEST_RM_R:
++                case CPU64::BK_TEST_RM_IMM:
++                    em.emitTestInstruction(rec);
++                    break;
++
++                case CPU64::BK_INCDEC:
++                    em.emitIncDecInstruction(rec, nextRip, done, exitDepth);
++                    break;
++
++                case CPU64::BK_CMOV:
++                    if (!em.emitCmovInstruction(rec)) handled = false;
++                    break;
++
++                case CPU64::BK_SETCC:
++                    em.emitSetccInstruction(rec, nextRip, done, exitDepth);
++                    break;
++
++                case CPU64::BK_MOV128_LD:
++                case CPU64::BK_MOV128_ST:
++                    em.emitMov128Instruction(rec, nextRip, done, exitDepth);
++                    break;
++
++                case CPU64::BK_CVTSS_SD:
++                case CPU64::BK_CVTSI_FP:
++                case CPU64::BK_CVTFP_SI:
++                    if (!em.emitCvtScalarInstruction(rec)) handled = false;
++                    break;
++
++                case CPU64::BK_UCOMISS:
++                case CPU64::BK_UCOMISD:
++                    em.emitUcomisInstruction(rec);
++                    break;
++
 +                case CPU64::BK_PUSH:
 +                    em.loadReg64(X64_RSP);
 +                    c.i64Const(8); c.u8(0x7D); // i64.sub
@@ -2858,6 +4752,17 @@ index 00000000..52301273
 +                        em.loadReg64(rec.sub); c.localSet(L_A);
 +                    }
 +                    em.storeReg64Begin(X64_RSP); c.localGet(L_EA); em.storeReg64End(X64_RSP);
++                    em.emitFastWrite(8, nextRip, done, exitDepth);
++                    break;
++
++                case CPU64::BK_PUSH_RM:
++                    em.emitLoadRMTo(rec.mr, 8, rec.rexPresent != 0, L_C);
++                    em.loadReg64(X64_RSP);
++                    c.i64Const(8); c.u8(0x7D); // i64.sub
++                    c.localTee(L_EA);
++                    c.localSet(L_B);
++                    em.storeReg64Begin(X64_RSP); c.localGet(L_B); em.storeReg64End(X64_RSP);
++                    c.localGet(L_C); c.localSet(L_A);
 +                    em.emitFastWrite(8, nextRip, done, exitDepth);
 +                    break;
 +
@@ -2885,13 +4790,21 @@ index 00000000..52301273
 +                    break;
 +
 +                case CPU64::BK_MOVZX:
-+                    if ((rec.sub == 1 || rec.sub == 2) && (size == 4 || size == 8) && !rec.mr.isReg) {
-+                        em.emitEA(rec.mr);
-+                        em.emitFastRead(rec.sub);
-+                        em.storeReg32ZeroExt(rec.mr.regField); // zero-extends to 64-bit too!
-+                    } else {
-+                        handled = false;
-+                    }
++                case CPU64::BK_MOVSX:
++                    if (!em.emitMovzxSxInstruction(rec)) handled = false;
++                    break;
++
++                case CPU64::BK_SHIFT_IMM:
++                case CPU64::BK_SHIFT_CL:
++                    if (!em.emitShiftInstruction(rec, nextRip, done, exitDepth)) handled = false;
++                    break;
++
++                case CPU64::BK_F7_MULDIV:
++                    if (!em.emitF7MulDivInstruction(rec, insnRip, (U32)i, exitDepth)) handled = false;
++                    break;
++
++                case CPU64::BK_CDQ:
++                    em.emitCdqInstruction(rec);
 +                    break;
 +
 +                case CPU64::BK_MOVSS_LD:
@@ -2954,7 +4867,7 @@ index 00000000..52301273
 +                    break;
 +
 +                case CPU64::BK_FP_SS:
-+                    if (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E || rec.sub == 0x51) {
++                    if (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E || rec.sub == 0x51 || rec.sub == 0x5D || rec.sub == 0x5F) {
 +                        if (rec.mr.isReg) {
 +                            c.localGet(L_CPU); c.f32Load(em.off.xmm + (U32)rec.mr.rmIndex * 16);
 +                        } else {
@@ -2966,6 +4879,13 @@ index 00000000..52301273
 +                        c.localGet(L_CPU);
 +                        if (rec.sub == 0x51) { // SQRTSS
 +                            c.localGet(L_F0); c.u8(0x91); // f32.sqrt
++                        } else if (rec.sub == 0x5D || rec.sub == 0x5F) {
++                            c.localGet(L_CPU); c.f32Load(em.off.xmm + (U32)rec.mr.regField * 16);
++                            c.localSet(L_F1);
++                            c.localGet(L_F1); c.localGet(L_F0);
++                            c.localGet(L_F1); c.localGet(L_F0);
++                            c.u8(rec.sub == 0x5D ? 0x5D : 0x5E); // f32.lt/gt
++                            c.u8(0x1B); // select
 +                        } else {
 +                            c.localGet(L_CPU); c.f32Load(em.off.xmm + (U32)rec.mr.regField * 16);
 +                            c.localGet(L_F0);
@@ -2978,7 +4898,7 @@ index 00000000..52301273
 +                    break;
 +
 +                case CPU64::BK_FP_SD:
-+                    if (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E || rec.sub == 0x51) {
++                    if (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E || rec.sub == 0x51 || rec.sub == 0x5D || rec.sub == 0x5F) {
 +                        if (rec.mr.isReg) {
 +                            c.localGet(L_CPU); c.f64Load(em.off.xmm + (U32)rec.mr.rmIndex * 16);
 +                        } else {
@@ -2990,6 +4910,13 @@ index 00000000..52301273
 +                        c.localGet(L_CPU);
 +                        if (rec.sub == 0x51) { // SQRTSD
 +                            c.localGet(L_D0); c.u8(0x9F); // f64.sqrt
++                        } else if (rec.sub == 0x5D || rec.sub == 0x5F) {
++                            c.localGet(L_CPU); c.f64Load(em.off.xmm + (U32)rec.mr.regField * 16);
++                            c.localSet(L_D1);
++                            c.localGet(L_D1); c.localGet(L_D0);
++                            c.localGet(L_D1); c.localGet(L_D0);
++                            c.u8(rec.sub == 0x5D ? 0x63 : 0x64); // f64.lt/gt
++                            c.u8(0x1B); // select
 +                        } else {
 +                            c.localGet(L_CPU); c.f64Load(em.off.xmm + (U32)rec.mr.regField * 16);
 +                            c.localGet(L_D0);
@@ -3002,31 +4929,141 @@ index 00000000..52301273
 +                    break;
 +
 +                case CPU64::BK_PLOGIC:
-+                    if (rec.mr.isReg && (rec.sub == 0x54 || rec.sub == 0x56 || rec.sub == 0x57 ||
-+                                         rec.sub == 0xDB || rec.sub == 0xEB || rec.sub == 0xEF)) {
++                    if (rec.sub == 0x54 || rec.sub == 0x55 || rec.sub == 0x56 || rec.sub == 0x57 ||
++                        rec.sub == 0xDB || rec.sub == 0xDF || rec.sub == 0xEB || rec.sub == 0xEF) {
 +                        U32 simdOp = (rec.sub == 0x54 || rec.sub == 0xDB) ? 0x4E :
++                                     (rec.sub == 0x55 || rec.sub == 0xDF) ? 0x4F :
 +                                     (rec.sub == 0x56 || rec.sub == 0xEB) ? 0x50 : 0x51;
 +                        c.localGet(L_CPU);
-+                        c.localGet(L_CPU); c.v128Load(em.off.xmm + (U32)rec.mr.regField * 16);
-+                        c.localGet(L_CPU); c.v128Load(em.off.xmm + (U32)rec.mr.rmIndex * 16);
-+                        c.u8(0xFD); c.uleb(simdOp);
++                        if (rec.sub == 0x55 || rec.sub == 0xDF) {
++                            // v128.andnot(a,b) is a & ~b; x86 ANDN is ~dest & src,
++                            // so pass the source first and the destination second.
++                            em.emitPushXmmV128(rec.mr);
++                            em.emitPushXmmRegV128(rec.mr.regField);
++                        } else {
++                            em.emitPushXmmRegV128(rec.mr.regField);
++                            em.emitPushXmmV128(rec.mr);
++                        }
++                        em.emitSimd(simdOp);
 +                        c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
 +                    } else {
 +                        handled = false;
 +                    }
 +                    break;
 +
-+                case CPU64::BK_FP_PS:
-+                    if (rec.mr.isReg && (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E)) {
-+                        U32 simdOp = (rec.sub == 0x58) ? 0xE4 : (rec.sub == 0x5C) ? 0xE5 : (rec.sub == 0x59) ? 0xE6 : 0xE7;
++                case CPU64::BK_PCMPEQ:
++                    if (rec.sub == 8 || rec.sub == 16 || rec.sub == 32) {
++                        U32 simdOp = rec.sub == 8 ? 0x23 : rec.sub == 16 ? 0x2D : 0x37;
 +                        c.localGet(L_CPU);
-+                        c.localGet(L_CPU); c.v128Load(em.off.xmm + (U32)rec.mr.regField * 16);
-+                        c.localGet(L_CPU); c.v128Load(em.off.xmm + (U32)rec.mr.rmIndex * 16);
-+                        c.u8(0xFD); c.uleb(simdOp);
++                        em.emitPushXmmRegV128(rec.mr.regField);
++                        em.emitPushXmmV128(rec.mr);
++                        em.emitSimd(simdOp);
 +                        c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
 +                    } else {
 +                        handled = false;
 +                    }
++                    break;
++
++                case CPU64::BK_PMOVMSKB:
++                    if (rec.mr.isReg) {
++                        em.emitPushXmmRegV128(rec.mr.rmIndex);
++                        em.emitSimd(0x64); // i8x16.bitmask
++                        em.storeReg32ZeroExt(rec.mr.regField);
++                    } else {
++                        handled = false;
++                    }
++                    break;
++
++                case CPU64::BK_FP_PS:
++                    if (rec.sub == 0x58 || rec.sub == 0x59 || rec.sub == 0x5C || rec.sub == 0x5E ||
++                        rec.sub == 0x5D || rec.sub == 0x5F) {
++                        U32 simdOp = (rec.sub == 0x58) ? 0xE4 : (rec.sub == 0x5C) ? 0xE5 :
++                                     (rec.sub == 0x59) ? 0xE6 : (rec.sub == 0x5E) ? 0xE7 :
++                                     (rec.sub == 0x5D) ? 0xEA : 0xEB;
++                        c.localGet(L_CPU);
++                        if (rec.sub == 0x5D || rec.sub == 0x5F) {
++                            // Match x86/wasm_v128 operand order used by the exact executor.
++                            em.emitPushXmmV128(rec.mr);
++                            em.emitPushXmmRegV128(rec.mr.regField);
++                        } else {
++                            em.emitPushXmmRegV128(rec.mr.regField);
++                            em.emitPushXmmV128(rec.mr);
++                        }
++                        em.emitSimd(simdOp);
++                        c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
++                    } else {
++                        handled = false;
++                    }
++                    break;
++
++                case CPU64::BK_SHUFPS: {
++                    U8 imm = rec.sub;
++                    c.localGet(L_CPU);
++                    em.emitPushXmmRegV128(rec.mr.regField);
++                    em.emitPushXmmV128(rec.mr);
++                    em.emitSimd(0x0D); // i8x16.shuffle
++                    U32 lanes[4] = {
++                        (U32)(imm & 3),
++                        (U32)((imm >> 2) & 3),
++                        4 + (U32)((imm >> 4) & 3),
++                        4 + (U32)((imm >> 6) & 3)
++                    };
++                    for (U32 li = 0; li < 4; li++) {
++                        for (U32 byte = 0; byte < 4; byte++) c.u8((U8)(lanes[li] * 4 + byte));
++                    }
++                    c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
++                    break;
++                }
++
++                case CPU64::BK_CVTPS_DQ:
++                    if (rec.sub <= 2) {
++                        c.localGet(L_CPU);
++                        em.emitPushXmmV128(rec.mr);
++                        if (rec.sub == 0) {
++                            em.emitSimd(0xFA); // f32x4.convert_i32x4_s
++                        } else {
++                            em.emitSimd(rec.sub == 1 ? 0x6A : 0x69); // nearest/trunc f32x4
++                            em.emitSimd(0xF8); // i32x4.trunc_sat_f32x4_s
++                        }
++                        c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
++                    } else {
++                        handled = false;
++                    }
++                    break;
++
++                case CPU64::BK_CVTPS_PD:
++                    if (rec.mr.isReg) {
++                        c.localGet(L_CPU);
++                        em.emitPushXmmRegV128(rec.mr.rmIndex);
++                        em.emitSimd(rec.sub == 0 ? 0x5F : 0x5E); // promote low f32x4 / demote f64x2 zero
++                        c.v128Store(em.off.xmm + (U32)rec.mr.regField * 16);
++                    } else {
++                        handled = false;
++                    }
++                    break;
++
++                case CPU64::BK_MOVD_TO_XMM:
++                case CPU64::BK_MOVD_FROM_XMM:
++                    if (!em.emitMovdInstruction(rec, nextRip, done, exitDepth)) handled = false;
++                    break;
++
++                case CPU64::BK_MOVQ_XMM_LD: {
++                    U32 xr = (U32)rec.mr.regField * 16;
++                    if (rec.mr.isReg) {
++                        c.localGet(L_CPU); c.localGet(L_CPU); c.i64Load(em.off.xmm + (U32)rec.mr.rmIndex * 16);
++                        c.i64Store(em.off.xmm + xr);
++                    } else {
++                        em.emitEA(rec.mr);
++                        em.emitFastRead(8);
++                        c.localSet(L_C);
++                        c.localGet(L_CPU); c.localGet(L_C); c.i64Store(em.off.xmm + xr);
++                    }
++                    c.localGet(L_CPU); c.i64Const(0); c.i64Store(em.off.xmm + xr + 8);
++                    break;
++                }
++
++                case CPU64::BK_UNARY:
++                    if (!em.emitUnaryInstruction(rec, nextRip, done, exitDepth)) handled = false;
 +                    break;
 +
 +                case CPU64::BK_JCC8: {
@@ -3070,9 +5107,7 @@ index 00000000..52301273
 +                    em.emitFastRead(8);
 +                    c.localSet(L_A);
 +                    em.storeReg64Begin(X64_RSP); c.localGet(L_B); em.storeReg64End(X64_RSP);
-+                    c.localGet(L_CPU); c.localGet(L_A); c.i64Store(em.off.rip);
-+                    c.localGet(L_RAN); c.i32Const((S32)done); c.u8(0x6A); c.localSet(L_RAN);
-+                    c.br(exitDepth);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -3081,9 +5116,7 @@ index 00000000..52301273
 +                    if (rec.mr.isReg) em.loadReg64(rec.mr.rmIndex);
 +                    else { em.emitEA(rec.mr); em.emitFastRead(8); }
 +                    c.localSet(L_A);
-+                    c.localGet(L_CPU); c.localGet(L_A); c.i64Store(em.off.rip);
-+                    c.localGet(L_RAN); c.i32Const((S32)done); c.u8(0x6A); c.localSet(L_RAN);
-+                    c.br(exitDepth);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -3100,9 +5133,9 @@ index 00000000..52301273
 +                    // On SMC miss we want RIP = target (stored right after), so exit with nextRip is not right;
 +                    // use fallback if CALL_IND misses — actually store L_B on SMC exit too:
 +                    em.emitFastWrite(8, nextRip, done, exitDepth);
-+                    c.localGet(L_CPU); c.localGet(L_B); c.i64Store(em.off.rip);
-+                    c.localGet(L_RAN); c.i32Const((S32)done); c.u8(0x6A); c.localSet(L_RAN);
-+                    c.br(exitDepth);
++                    c.localGet(L_A); c.localSet(L_C); // preserve return address scratch; target in L_B
++                    c.localGet(L_B); c.localSet(L_A);
++                    em.emitDynamicBranchTo(ripToIdx, done, dispatchDepth, exitDepth);
 +                    endedWithTerm = true;
 +                    break;
 +                }
@@ -3113,11 +5146,19 @@ index 00000000..52301273
 +                }
 +
 +                if (!handled) {
-+                    // Fallback to exact C++ single-BRec executor
++                    // Fallback to exact C++ single-BRec executor. Commit the
++                    // cached GPRs first, then refresh them because the record
++                    // may mutate any register.
++                    em.emitStoreAllRegs();
++                    em.emitStoreRflags();
++                    em.emitInvalidateTlbCache();
 +                    c.localGet(L_CPU);
 +                    c.i32Const((S32)(uintptr_t)&recs[i]);
 +                    c.i64Const((S64)insnRip);
 +                    c.call(IMP_FB);
++                    em.emitLoadAllRegs();
++                    em.emitLoadRflags();
++                    em.emitInvalidateTlbCache();
 +                    c.localTee(L_T32);
 +                    c.u8(0x04); c.u8(0x40); // if (slowWrite || bailOut)
 +                    c.localGet(L_T32); c.i32Const(2); c.u8(0x71); // bailOut?
@@ -3143,6 +5184,8 @@ index 00000000..52301273
 +
 +        c.u8(0x0B); // end loop $dispatch
 +        c.u8(0x0B); // end block $exit
++        em.emitStoreAllRegs();
++        em.emitStoreRflags();
 +        c.localGet(L_RAN);
 +        c.u8(0x0B); // end func
 +
@@ -3153,7 +5196,7 @@ index 00000000..52301273
 +        mod.b.insert(mod.b.end(), hdr, hdr + 8);
 +
 +        // Section 1: Type section
-+        // T0: (i32) -> i32                 [run]
++        // T0: (i32 cpu, i64 regs[16], i32 rflags) -> i32 [run]
 +        // T1: (i32, i64) -> i32            [r8, r16, r32]
 +        // T2: (i32, i64) -> i64            [r64]
 +        // T3: (i32, i64, i32) -> i32       [w8, w16, w32]
@@ -3166,7 +5209,8 @@ index 00000000..52301273
 +            secType.uleb((U32)params.size()); for (U8 t : params) secType.u8(t);
 +            secType.uleb((U32)results.size()); for (U8 t : results) secType.u8(t);
 +        };
-+        addSig({0x7F}, {0x7F});             // 0: run
++        addSig({0x7F, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E,
++                0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7E, 0x7F}, {0x7F}); // 0: run
 +        addSig({0x7F, 0x7E}, {0x7F});       // 1: r8/r16/r32
 +        addSig({0x7F, 0x7E}, {0x7E});       // 2: r64
 +        addSig({0x7F, 0x7E, 0x7F}, {0x7F}); // 3: w8/w16/w32
@@ -3176,15 +5220,17 @@ index 00000000..52301273
 +
 +        // Section 2: Import section (memory + 9 helper functions)
 +        WBuf secImp;
-+        secImp.uleb(1 + IMP_COUNT);
++        secImp.uleb(2 + IMP_COUNT);
 +        // env.memory: shared memory, min=0, max=65536 (4 GiB)
 +        secImp.str("env"); secImp.str("memory"); secImp.u8(0x02); secImp.u8(0x03); secImp.uleb(0); secImp.uleb(65536);
++        // env.table: shared funcref table used for cross-trace call_indirect.
++        secImp.str("env"); secImp.str("table"); secImp.u8(0x01); secImp.u8(0x70); secImp.u8(0x00); secImp.uleb(0);
 +        auto addFnImp = [&](const char* name, U32 typeIdx) {
 +            secImp.str("env"); secImp.str(name); secImp.u8(0x00); secImp.uleb(typeIdx);
 +        };
 +        addFnImp("r8",  1); addFnImp("r16", 1); addFnImp("r32", 1); addFnImp("r64", 2);
 +        addFnImp("w8",  3); addFnImp("w16", 3); addFnImp("w32", 3); addFnImp("w64", 4);
-+        addFnImp("fb",  5);
++        addFnImp("fb",  5); addFnImp("lj",  1);
 +        mod.section(2, secImp);
 +
 +        // Section 3: Function section (1 function of type 0)
@@ -3201,13 +5247,22 @@ index 00000000..52301273
 +
 +        // Section 10: Code section
 +        WBuf funcBody;
-+        // Local declarations (excluding param 0 L_CPU):
-+        // 6x i32 (L_PC..L_T32), 4x i64 (L_EA..L_B), 1x f32 (L_F0), 1x f64 (L_D0)
-+        funcBody.uleb(4);
-+        funcBody.uleb(6); funcBody.u8(0x7F);
-+        funcBody.uleb(4); funcBody.u8(0x7E);
-+        funcBody.uleb(1); funcBody.u8(0x7D);
-+        funcBody.uleb(1); funcBody.u8(0x7C);
++        // Local declarations (excluding param 0 L_CPU). Declaration order fixes
++        // the numeric indices declared in JitLocal above.
++        funcBody.uleb(13);
++        funcBody.uleb(6); funcBody.u8(0x7F); // L_PC..L_T32 (i32)
++        funcBody.uleb(4); funcBody.u8(0x7E); // L_EA..L_B (i64)
++        funcBody.uleb(1); funcBody.u8(0x7D); // L_F0
++        funcBody.uleb(1); funcBody.u8(0x7C); // L_D0
++        funcBody.uleb(4); funcBody.u8(0x7E); // L_C..L_E (i64)
++        funcBody.uleb(1); funcBody.u8(0x7D); // L_F1
++        funcBody.uleb(1); funcBody.u8(0x7C); // L_D1
++        funcBody.uleb(2); funcBody.u8(0x7E); // extra i64 scratch
++        funcBody.uleb(1); funcBody.u8(0x7F); // extra i32 scratch
++        funcBody.uleb(1); funcBody.u8(0x7E); // L_RPAGE
++        funcBody.uleb(1); funcBody.u8(0x7F); // L_RDELTA
++        funcBody.uleb(1); funcBody.u8(0x7E); // L_WPAGE
++        funcBody.uleb(1); funcBody.u8(0x7F); // L_WDELTA
 +        funcBody.b.insert(funcBody.b.end(), c.b.begin(), c.b.end());
 +
 +        WBuf secCode;
@@ -3230,9 +5285,11 @@ index 00000000..52301273
 +            (U32)(uintptr_t)&jitRead32Miss, (U32)(uintptr_t)&jitRead64Miss,
 +            (U32)(uintptr_t)&jitWrite8Miss, (U32)(uintptr_t)&jitWrite16Miss,
 +            (U32)(uintptr_t)&jitWrite32Miss,(U32)(uintptr_t)&jitWrite64Miss,
-+            (U32)(uintptr_t)&jitExecRecFallback
++            (U32)(uintptr_t)&jitExecRecFallback,
++            (U32)(uintptr_t)&WasmJit64::jitLookupTrace
 +        );
 +        if (slot == 0) {
++            g_jitCompileFailures.fetch_add(1, std::memory_order_relaxed);
 +            entry.jitState = 2; // mark ineligible so we don't retry
 +            return;
 +        }
@@ -3242,6 +5299,8 @@ index 00000000..52301273
 +        cpu->jitSlotCursor++;
 +        entry.jitFn = reinterpret_cast<CPU64::JitFn>((uintptr_t)slot);
 +        entry.jitState = 1;
++        g_jitCompiledTraces.fetch_add(1, std::memory_order_relaxed);
++        g_jitCompiledRecs.fetch_add(totalRecs, std::memory_order_relaxed);
 +    }
 +};
 +
@@ -3544,19 +5603,22 @@ index 6b17e257..0c60571e 100644
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
 diff --git a/source/opengl/gl64bridge.cpp b/source/opengl/gl64bridge.cpp
-index d57d4fd3..599d12e2 100644
+index d57d4fd3..6c802321 100644
 --- a/source/opengl/gl64bridge.cpp
 +++ b/source/opengl/gl64bridge.cpp
-@@ -138,14 +138,23 @@ GLuint        g_emDepthRb  = 0;
+@@ -138,14 +138,25 @@ GLuint        g_emDepthRb  = 0;
  // The guest's framebuffer bindings (M29). Guest FBO ids are host ids passed
  // through; the guest's DEFAULT framebuffer (0) is our offscreen g_emFbo.
  GLuint        g_guestDrawFbo = 0, g_guestReadFbo = 0;
-+GLuint        g_cachedDrawFbo = 0xFFFFFFFFu, g_cachedReadFbo = 0xFFFFFFFFu;
-+bool          g_glScissorOn = false;
- inline GLuint hostFbo(GLuint guest) { return guest ? guest : g_emFbo; }
+-inline GLuint hostFbo(GLuint guest) { return guest ? guest : g_emFbo; }
 -// Re-establish the guest's FBO bindings on the GL thread. Draws/clears call
 -// this first because the present path (readbackAndPresent) and glemu move the
 -// binding underneath the guest.
++GLuint        g_cachedDrawFbo = 0xFFFFFFFFu, g_cachedReadFbo = 0xFFFFFFFFu;
++bool          g_glScissorOn = false;
++static bool   g_guestScissorExplicit = false;
++static int g_directDefaultFbo = 0;
++inline GLuint hostFbo(GLuint guest) { return guest ? guest : (g_directDefaultFbo ? 0 : g_emFbo); }
 +inline void invalidateFboCache() { g_cachedDrawFbo = 0xFFFFFFFFu; g_cachedReadFbo = 0xFFFFFFFFu; }
 +// Re-establish the guest's FBO bindings on the GL thread, skipping redundant
 +// WebGL2 JS-bridge calls when already bound.
@@ -3576,7 +5638,7 @@ index d57d4fd3..599d12e2 100644
  }
  void*         g_glContext = nullptr;      // sentinel only; real ctx is g_emCtx
  #else
-@@ -155,23 +164,119 @@ SDL_GLContext g_glContext    = nullptr;
+@@ -155,23 +166,127 @@ SDL_GLContext g_glContext    = nullptr;
  bool          g_glInitFailed = false;
  
  #ifdef __EMSCRIPTEN__
@@ -3613,14 +5675,18 @@ index d57d4fd3..599d12e2 100644
 -        fn();
 +        ensureEmCtxCurrent();
 +        for (auto& op : batch) op();
-+    });
-+}
+     });
+ }
 +
 +static std::atomic<unsigned> g_diagSyncHops{0};
 +static std::atomic<unsigned> g_diagDraws{0};
 +static std::atomic<unsigned> g_diagBatchOps{0};
 +static double g_diagSyncMs = 0.0;
 +static double g_diagGlExecMs = 0.0;
++static std::atomic<unsigned> g_diagSyncFn[1024];
++static std::atomic<unsigned> g_diagAllFn[1024];
++static std::atomic<unsigned> g_diagQueuedFn[1024];
++static std::atomic<U64> g_currentFnId{0};
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE double bw64_perf_stat(int which) {
 +    switch (which) {
@@ -3666,13 +5732,15 @@ index d57d4fd3..599d12e2 100644
 +            g_swapsInFlight--;
 +        }
 +        g_swapCv.notify_one();
-     });
- }
++    });
++}
 +
 +template <typename Fn>
 +inline void glOnMain(Fn&& fn) {
 +    double t0 = emscripten_get_now();
 +    g_diagSyncHops.fetch_add(1, std::memory_order_relaxed);
++    U64 syncFn = g_currentFnId.load(std::memory_order_relaxed);
++    if (syncFn < 1024) g_diagSyncFn[syncFn].fetch_add(1, std::memory_order_relaxed);
 +    if (g_glBatch.empty()) {
 +        xwireRunOnMainThread([&]{
 +            ensureEmCtxCurrent();
@@ -3694,6 +5762,8 @@ index d57d4fd3..599d12e2 100644
 +template <typename Fn>
 +inline void glOnMainAsync(Fn&& fn, size_t payloadBytes = 0) {
 +    g_diagBatchOps.fetch_add(1, std::memory_order_relaxed);
++    U64 qfn = g_currentFnId.load(std::memory_order_relaxed);
++    if (qfn < 1024) g_diagQueuedFn[qfn].fetch_add(1, std::memory_order_relaxed);
 +    g_glBatch.emplace_back(std::forward<Fn>(fn));
 +    g_glBatchBytes += payloadBytes;
 +    if (g_glBatch.size() >= 2048 || g_glBatchBytes >= 16 * 1024 * 1024) {
@@ -3707,7 +5777,7 @@ index d57d4fd3..599d12e2 100644
  // Record an immediate-mode call (color/normal/vertex) into g_immOps when inside
  // a glBegin..glEnd block so it can be replayed in one hop at glEnd; otherwise
  // (a stray color/normal outside glBegin/glEnd) fall back to a direct hop. fn is
-@@ -186,7 +291,10 @@ inline void glOnMain(Fn&& fn) {
+@@ -186,7 +301,10 @@ inline void glOnMain(Fn&& fn) {
  // handled in ensureContext); run inline.
  template <typename Fn>
  inline void glOnMain(Fn&& fn) { fn(); }
@@ -3718,7 +5788,7 @@ index d57d4fd3..599d12e2 100644
  #define RECORD_IMM(fn, a0, a1, a2, a3, stmt) do { stmt; } while (0)
  #endif
  
-@@ -342,10 +450,11 @@ bool ensureContext() {
+@@ -342,10 +460,11 @@ bool ensureContext() {
          emscripten_webgl_init_context_attributes(&attr);
          attr.majorVersion = 2;
          attr.minorVersion = 0;
@@ -3731,15 +5801,18 @@ index d57d4fd3..599d12e2 100644
          attr.enableExtensionsByDefault = true;
          // This code runs on the platform "main" thread (the PROXY_TO_PTHREAD main
          // pthread). The build transfers #gl64canvas to THIS pthread at startup as an
-@@ -356,6 +465,7 @@ bool ensureContext() {
+@@ -356,6 +475,10 @@ bool ensureContext() {
          // glBegin/glEnd works on this thread. renderViaOffscreenBackBuffer lets a
          // single frame be composited across event callbacks and presented via an
          // explicit swap (we glReadPixels our FBO and hand off to the X11 sink).
 +        attr.explicitSwapControl = true;
++        // Direct presentation without the offscreen backbuffer is catastrophic
++        // in current Chromium (implicit presentation starves the pthread loop),
++        // so keep explicit commit despite its blit cost.
          attr.renderViaOffscreenBackBuffer = true;
          // A canvas can hold only ONE context. The page's "#canvas" is already
          // owned by SDL's emscripten renderer (SDL_CreateRenderer makes a WebGL
-@@ -574,20 +684,51 @@ bool ensureContext() {
+@@ -574,20 +697,53 @@ bool ensureContext() {
  #endif // __EMSCRIPTEN__
  }
  
@@ -3760,6 +5833,8 @@ index d57d4fd3..599d12e2 100644
 +static int g_guestW = 640, g_guestH = 480;
 +static GLint g_lastVpX = 0, g_lastVpY = 0;
 +static GLsizei g_lastVpW = 640, g_lastVpH = 480;
++static GLint g_curVp[4] = {0, 0, 640, 480};
++static GLuint g_currentProgram = 0;
 +
 +static void computeTargetSize(int gw, int gh, int& outW, int& outH) {
 +    int fw = g_fsTargetW.load(std::memory_order_relaxed);
@@ -3798,7 +5873,7 @@ index d57d4fd3..599d12e2 100644
      }
  #endif
  }
-@@ -602,6 +743,85 @@ void readbackAndPresent() {
+@@ -602,6 +758,141 @@ void readbackAndPresent() {
      }
      int w = g_drawW, h = g_drawH;
      if (w <= 0 || h <= 0) return;
@@ -3811,11 +5886,15 @@ index d57d4fd3..599d12e2 100644
 +    static int directW = 0, directH = 0;
 +    if (directPresent < 0) {
 +        directPresent = MAIN_THREAD_EM_ASM_INT({
-+            var el = document.getElementById('gl64canvas');
++            var el = (typeof document !== 'undefined') ? document.getElementById('gl64canvas') : null;
 +            return (el && el.dataset && el.dataset.directPresent === '1') ? 1 : 0;
 +        });
 +    }
 +    if (directPresent == 1 && g_emFbo) {
++        // The canvas is already the presentation target in direct-present mode.
++        // Rendering the guest default framebuffer straight to the WebGL backbuffer
++        // avoids a full-screen SwiftShader blit on every swap with no visual change.
++        g_directDefaultFbo = 1;
 +        int tw = g_guestW, th = g_guestH;
 +        computeTargetSize(g_guestW, g_guestH, tw, th);
 +        if (tw > 0 && th > 0 && (tw != g_drawW || th != g_drawH)) {
@@ -3833,29 +5912,39 @@ index d57d4fd3..599d12e2 100644
 +            directW = w;
 +            directH = h;
 +            EM_ASM({
-+                if (typeof GL !== 'undefined' && GL.currentContext && GL.currentContext.GLctx && GL.currentContext.GLctx.canvas) {
-+                    GL.currentContext.GLctx.canvas.width = $0;
-+                    GL.currentContext.GLctx.canvas.height = $1;
++                var info = (typeof GL !== 'undefined' && GL.offscreenCanvases) ? GL.offscreenCanvases['gl64canvas'] : null;
++                var off = info && info.offscreenCanvas;
++                if (off) {
++                    off.width = $0;
++                    off.height = $1;
++                    if (info.canvasSharedPtr) {
++                        HEAP32[info.canvasSharedPtr >> 2] = $0;
++                        HEAP32[(info.canvasSharedPtr + 4) >> 2] = $1;
++                    }
++                }
++                var el = (typeof document !== 'undefined') ? document.getElementById('gl64canvas') : null;
++                if (!el && typeof GL !== 'undefined' && GL.currentContext && GL.currentContext.GLctx) el = GL.currentContext.GLctx.canvas;
++                if (el) {
++                    el.width = $0;
++                    el.height = $1;
++                }
++                if (typeof GL !== 'undefined' && GL.currentContext && GL.currentContext.GLctx) {
++                    var gl = GL.currentContext.GLctx;
++                    console.log('gl64 backing resize target', $0, $1, 'drawingBuffer', gl.drawingBufferWidth, gl.drawingBufferHeight, 'ctxcanvas', gl.canvas.width, gl.canvas.height, 'off', off ? [off.width, off.height] : null, 'infokey', !!(GL.offscreenCanvases && GL.offscreenCanvases['gl64canvas']));
 +                }
 +            }, w, h);
 +            MAIN_THREAD_ASYNC_EM_ASM({
-+                var el = document.getElementById('gl64canvas');
++                var el = (typeof document !== 'undefined') ? document.getElementById('gl64canvas') : null;
 +                if (el) el.hidden = false;
 +            });
 +            g_xwirePresentSink->onWindowMapped(g_currentDrawable, g_guestW, g_guestH);
 +        }
-+        bool scissor = g_glScissorOn;
-+        if (scissor) glDisable(GL_SCISSOR_TEST);
-+        glBindFramebuffer(GL_READ_FRAMEBUFFER, g_emFbo);
-+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-+        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-+        glBindFramebuffer(GL_FRAMEBUFFER, g_emFbo);
-+        g_cachedDrawFbo = g_emFbo;
-+        g_cachedReadFbo = g_emFbo;
-+        if (scissor) glEnable(GL_SCISSOR_TEST);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        g_cachedDrawFbo = 0;
++        g_cachedReadFbo = 0;
 +        emscripten_webgl_commit_frame();
 +        g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
-+        if (getenv("BW64_GLRATE")) {
++        {
 +            const double end = emscripten_get_now();
 +            frames++;
 +            readback += end - start;
@@ -3869,10 +5958,52 @@ index d57d4fd3..599d12e2 100644
 +                double frameMs = span / frames;
 +                double syncPerFrame = sm / frames;
 +                double glExecPerFrame = (ge + readback) / frames;
-+                fprintf(stderr, "BW64 GL rate: %.2f fps (%.1f ms/f: glExec=%.1f ms, glWait=%.1f ms [%.1f hops/f, %.0f ops/f, %.0f draws/f], cpu=%.1f ms)\n",
++                klog_fmt("BW64 GL rate: %.2f fps (%.1f ms/f: glExec=%.1f ms, glWait=%.1f ms [%.1f hops/f, %.0f ops/f, %.0f draws/f], cpu=%.1f ms)",
 +                        frames * 1000.0 / span, frameMs, glExecPerFrame, syncPerFrame,
 +                        (double)sh / frames, (double)bo / frames, (double)dr / frames,
 +                        frameMs - syncPerFrame);
++                char fnbuf[160] = {0};
++                int used = 0;
++                for (int rank = 0; rank < 4; rank++) {
++                    unsigned best = 0; int bestFn = -1;
++                    for (int fi = 0; fi < 1024; fi++) {
++                        unsigned c = g_diagSyncFn[fi].load(std::memory_order_relaxed);
++                        if (c > best) { best = c; bestFn = fi; }
++                    }
++                    if (bestFn < 0 || !best) break;
++                    used += snprintf(fnbuf + used, sizeof(fnbuf) - used, "%s%d:%u", rank ? "," : " syncFn=", bestFn, best);
++                    g_diagSyncFn[bestFn].store(0, std::memory_order_relaxed);
++                }
++                if (used) klog_fmt("BW64 GL syncfns:%s", fnbuf);
++                used = 0; fnbuf[0] = 0;
++                for (int rank = 0; rank < 6; rank++) {
++                    unsigned best = 0; int bestFn = -1;
++                    for (int fi = 0; fi < 1024; fi++) {
++                        unsigned c = g_diagAllFn[fi].load(std::memory_order_relaxed);
++                        if (c > best) { best = c; bestFn = fi; }
++                    }
++                    if (bestFn < 0 || !best) break;
++                    used += snprintf(fnbuf + used, sizeof(fnbuf) - used, "%s%d:%u", rank ? "," : " allFn=", bestFn, best);
++                    g_diagAllFn[bestFn].store(0, std::memory_order_relaxed);
++                }
++                if (used) klog_fmt("BW64 GL hotfns:%s", fnbuf);
++                used = 0; fnbuf[0] = 0;
++                for (int rank = 0; rank < 12; rank++) {
++                    unsigned best = 0; int bestFn = -1;
++                    for (int fi = 0; fi < 1024; fi++) {
++                        unsigned c = g_diagQueuedFn[fi].load(std::memory_order_relaxed);
++                        if (c > best) { best = c; bestFn = fi; }
++                    }
++                    if (bestFn < 0 || !best) break;
++                    used += snprintf(fnbuf + used, sizeof(fnbuf) - used, "%s%d:%u", rank ? "," : " qFn=", bestFn, best);
++                    g_diagQueuedFn[bestFn].store(0, std::memory_order_relaxed);
++                }
++                if (used) klog_fmt("BW64 GL queuedfns:%s", fnbuf);
++                for (int fi = 0; fi < 1024; fi++) {
++                    g_diagSyncFn[fi].store(0, std::memory_order_relaxed);
++                    g_diagAllFn[fi].store(0, std::memory_order_relaxed);
++                    g_diagQueuedFn[fi].store(0, std::memory_order_relaxed);
++                }
 +                last = end;
 +                frames = 0;
 +                readback = 0;
@@ -3884,7 +6015,7 @@ index d57d4fd3..599d12e2 100644
      size_t pixels = (size_t)w * h;
      g_rgba.resize(pixels * 4);
      g_bgrx.resize(pixels * 4);
-@@ -615,18 +835,30 @@ void readbackAndPresent() {
+@@ -615,18 +906,30 @@ void readbackAndPresent() {
      // glReadPixels is bottom-up RGBA; the sink wants top-down BGRX (X11 ZPixmap
      // on a 0x00RRGGBB TrueColor visual == byte order B,G,R,X little-endian).
      for (int y = 0; y < h; y++) {
@@ -3921,7 +6052,7 @@ index d57d4fd3..599d12e2 100644
  }
  
  // --- argument decoders ------------------------------------------------------
-@@ -826,10 +1058,10 @@ void genObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
+@@ -826,10 +1129,10 @@ void genObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
  void deleteObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
      GLsizei n = (GLsizei)args.a[0];
      if (n <= 0 || n > 65536) return;
@@ -3936,15 +6067,29 @@ index d57d4fd3..599d12e2 100644
          switch (kind) {
              case GenKind::Buffer:      glDeleteBuffers(n, p); break;
              case GenKind::Texture:     glDeleteTextures(n, p); break;
-@@ -903,6 +1135,7 @@ struct ClientVao { ClientAttrib a[16]; GLuint elemBuf = 0; };
+@@ -898,11 +1201,20 @@ size_t texImageBytes(GLsizei w, GLsizei h, GLenum format, GLenum type) {
+ // copy the referenced vertex range (and client-side indices) out of guest
+ // memory into scratch buffers. Attrib + element-buffer state is per VAO, like
+ // GL; the array-buffer binding is global. All of it is guarded by g_glMutex.
+-struct ClientAttrib { U64 ptr = 0; GLint size = 4; GLenum type = GL_FLOAT; GLboolean norm = 0; GLsizei stride = 0; bool enabled = false; };
++struct ClientAttrib {
++    U64 ptr = 0; GLint size = 4; GLenum type = GL_FLOAT; GLboolean norm = 0; GLsizei stride = 0; bool enabled = false;
++    bool hostSet = false; GLuint hostBuf = 0; U64 hostPtr = 0;
++};
+ struct ClientVao { ClientAttrib a[16]; GLuint elemBuf = 0; };
  static std::unordered_map<GLuint, ClientVao> g_clientVaos;
  static GLuint g_curVao = 0, g_arrayBuf = 0;
  static GLuint g_scratchVbo[16], g_scratchIbo;
 +static size_t g_scratchVboCap[16] = {}, g_scratchIboCap = 0;
++struct ScratchAttribHost {
++    bool valid = false; GLuint vbo = 0; uintptr_t off = 0;
++    GLint size = 0; GLenum type = 0; GLboolean norm = 0; GLsizei stride = 0;
++};
++static ScratchAttribHost g_scratchAttribHost[16];
  
  static ClientVao& curClientVao() { return g_clientVaos[g_curVao]; }
  
-@@ -927,6 +1160,13 @@ static bool hasClientAttribs() {
+@@ -927,6 +1239,15 @@ static bool hasClientAttribs() {
  static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
      if (!vertexEnd) return;
      ClientVao& v = curClientVao();
@@ -3955,10 +6100,12 @@ index d57d4fd3..599d12e2 100644
 +    UploadedSpan spans[16];
 +    int nSpans = 0;
 +    GLuint restore = g_arrayBuf;
++    std::vector<std::function<void()>> ops;
++    size_t payload = 0;
      for (GLuint i = 0; i < 16; i++) {
          const ClientAttrib& c = v.a[i];
          if (!c.enabled || !c.ptr) continue;
-@@ -935,17 +1175,48 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -935,17 +1256,71 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
          U32 stride = c.stride ? (U32)c.stride : elem;
          U64 bytes = (vertexEnd - 1) * stride + elem;
          if (bytes > (64u << 20)) continue;        // corrupt range guard
@@ -3983,10 +6130,14 @@ index d57d4fd3..599d12e2 100644
 +        if (hitSpan >= 0) {
 +            GLuint vboIdx = spans[hitSpan].vboIdx;
 +            uintptr_t off = (uintptr_t)(c.ptr - spans[hitSpan].basePtr);
-+            glOnMainAsync([i, vboIdx, off, restore, csize, ctype, cnorm, cstride]{
++            ops.push_back([i, vboIdx, off, csize, ctype, cnorm, cstride]{
 +                glBindBuffer(GL_ARRAY_BUFFER, g_scratchVbo[vboIdx]);
-+                glVertexAttribPointer(i, csize, ctype, cnorm, cstride, (const void*)off);
-+                glBindBuffer(GL_ARRAY_BUFFER, restore);
++                ScratchAttribHost& st = g_scratchAttribHost[i];
++                if (!st.valid || st.vbo != g_scratchVbo[vboIdx] || st.off != off ||
++                    st.size != csize || st.type != ctype || st.norm != cnorm || st.stride != cstride) {
++                    glVertexAttribPointer(i, csize, ctype, cnorm, cstride, (const void*)off);
++                    st = {true, g_scratchVbo[vboIdx], off, csize, ctype, cnorm, cstride};
++                }
 +            });
 +            continue;
 +        }
@@ -3997,25 +6148,44 @@ index d57d4fd3..599d12e2 100644
 +        auto data = std::make_shared<std::vector<U8>>((size_t)uploadBytes);
 +        cpu->memory->memcpyFromGuest(data->data(), c.ptr, uploadBytes);
 +        spans[nSpans++] = { c.ptr, stride, uploadBytes, i };
-+        glOnMainAsync([i, uploadBytes, data, restore, csize, ctype, cnorm, cstride]{
++        ops.push_back([i, uploadBytes, data, csize, ctype, cnorm, cstride]{
              if (!g_scratchVbo[i]) glGenBuffers(1, &g_scratchVbo[i]);
              glBindBuffer(GL_ARRAY_BUFFER, g_scratchVbo[i]);
 -            glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, dp, GL_STREAM_DRAW);
 -            glVertexAttribPointer(i, c.size, c.type, c.norm, c.stride, nullptr);
+-            glBindBuffer(GL_ARRAY_BUFFER, restore);
++            bool reallocated = false;
 +            if (uploadBytes > g_scratchVboCap[i]) {
 +                size_t cap = std::max<size_t>((size_t)uploadBytes, g_scratchVboCap[i] * 2);
 +                glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap, nullptr, GL_DYNAMIC_DRAW);
 +                g_scratchVboCap[i] = cap;
++                reallocated = true;
 +            }
-+            glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)uploadBytes, data->data());
-+            glVertexAttribPointer(i, csize, ctype, cnorm, cstride, nullptr);
-             glBindBuffer(GL_ARRAY_BUFFER, restore);
--        });
-+        }, (size_t)uploadBytes);
++            static std::shared_ptr<std::vector<U8>> prevData[16];
++            bool unchanged = !reallocated && prevData[i] && prevData[i]->size() == data->size() &&
++                             memcmp(prevData[i]->data(), data->data(), data->size()) == 0;
++            if (!unchanged) {
++                glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)uploadBytes, data->data());
++                prevData[i] = data;
++            }
++            ScratchAttribHost& st = g_scratchAttribHost[i];
++            if (!st.valid || st.vbo != g_scratchVbo[i] || st.off != 0 ||
++                st.size != csize || st.type != ctype || st.norm != cnorm || st.stride != cstride) {
++                glVertexAttribPointer(i, csize, ctype, cnorm, cstride, nullptr);
++                st = {true, g_scratchVbo[i], 0, csize, ctype, cnorm, cstride};
++            }
+         });
++        payload += (size_t)uploadBytes;
++    }
++    if (!ops.empty()) {
++        glOnMainAsync([ops, restore]{
++            for (const auto& op : ops) op();
++            glBindBuffer(GL_ARRAY_BUFFER, restore);
++        }, payload);
      }
  }
  
-@@ -953,19 +1224,24 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -953,19 +1328,24 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
  // scratch IBO and return the highest index so the attribs can be sized.
  static U32 uploadClientIndices(GLBridgeCtx* cpu, U64 ptr, GLsizei count, GLenum type) {
      U32 isz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
@@ -4047,7 +6217,16 @@ index d57d4fd3..599d12e2 100644
      return maxIdx;
  }
  
-@@ -1297,13 +1573,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1175,6 +1555,8 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+     // guarded by g_glMutex (held above).
+     g_lastFnIdx = (g_lastFnIdx + 1) & 7;
+     g_lastFnIds[g_lastFnIdx] = fnId;
++    g_currentFnId.store(fnId, std::memory_order_relaxed);
++    if (fnId < 1024) g_diagAllFn[fnId].fetch_add(1, std::memory_order_relaxed);
+     // BW64_GLTRACE=2 logs every trapped fnId (verbose). NB: getenv is unreliable on
+     // guest worker threads in this pthread build (Module.ENV isn't always wired to
+     // workers), so this can stay silent even when GL is flowing — it's a best-effort
+@@ -1297,13 +1679,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          }
          case GL64_fn_glXSwapBuffers:
              if (g_glContext) {
@@ -4064,7 +6243,19 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          case GL64_fn_glXDestroyContext:
-@@ -1329,59 +1605,70 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1313,7 +1695,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+         case GL64_fn_glXGetCurrentDrawable:
+             return g_currentDrawable;
+         case GL64_fn_glXWaitGL:
+-            if (g_glContext) GL_MT(glFinish());
++            // The async GL queue already preserves command order, and all guest
++            // memory upload paths copy data before enqueueing. A blocking finish
++            // only serializes the emulated CPU behind browser rasterization.
++            if (g_glContext) glOnMainAsync([]{ glFlush(); });
+             return 0;
+         case GL64_fn_glXWaitX:
+         case GL64_fn_glXSwapIntervalEXT:
+@@ -1329,59 +1714,81 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          // Each gl* call is wrapped in GL_MT so it executes on the GL-owning
          // thread (the platform main thread on WASM; inline natively).
          case GL64_fn_glClearColor:
@@ -4106,6 +6297,10 @@ index d57d4fd3..599d12e2 100644
 -                GL_MT(glViewport((GLint)ai(args,0), (GLint)ai(args,1), (GLsizei)ai(args,2), (GLsizei)ai(args,3)));
 +                GLint vx = (GLint)ai(args,0), vy = (GLint)ai(args,1);
 +                GLsizei vw = (GLsizei)ai(args,2), vh = (GLsizei)ai(args,3);
++                g_curVp[0] = vx; g_curVp[1] = vy; g_curVp[2] = vw; g_curVp[3] = vh;
++                static std::atomic<int> vpLog{0};
++                if (vpLog.fetch_add(1, std::memory_order_relaxed) < 30)
++                    klog_fmt("gl64 viewport x=%d y=%d %dx%d guestFbo=%u", (int)vx, (int)vy, (int)vw, (int)vh, (unsigned)g_guestDrawFbo);
 +                if (g_guestDrawFbo == 0) {
 +                    g_lastVpX = vx; g_lastVpY = vy; g_lastVpW = vw; g_lastVpH = vh;
 +                    resizeTarget((int)vw, (int)vh);
@@ -4116,7 +6311,14 @@ index d57d4fd3..599d12e2 100644
 +                    vw = (GLsizei)(vw * sx + 0.5);
 +                    vh = (GLsizei)(vh * sy + 0.5);
 +                }
-+                GL_MT_ASYNC(glViewport(vx, vy, vw, vh));
++                GL_MT_ASYNC({
++                    glViewport(vx, vy, vw, vh);
++                    // WebGL's initial scissor rectangle does not reliably track
++                    // canvas resizes. Until the guest explicitly sets one, keep
++                    // the default scissor box matched to the drawable so an
++                    // enabled scissor test cannot clip a resized wide canvas.
++                    if (!g_guestScissorExplicit) glScissor(0, 0, vw, vh);
++                });
              }
              return 0;
          case GL64_fn_glEnable:
@@ -4161,8 +6363,17 @@ index d57d4fd3..599d12e2 100644
              return 0;
          case GL64_fn_glFlush:
              if (g_glContext) {
-@@ -1397,7 +1684,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
-             if (g_glContext) GL_MT(glFinish());
+@@ -1390,14 +1797,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+                     glOnMain([&]{ glFlush(); readbackAndPresent(); });
+                 else
+ #endif
+-                    GL_MT(glFlush());
++                    glOnMainAsync([]{ glFlush(); });
+             }
+             return 0;
+         case GL64_fn_glFinish:
+-            if (g_glContext) GL_MT(glFinish());
++            if (g_glContext) glOnMainAsync([]{ glFlush(); });
              return 0;
          case GL64_fn_glGetError: {
 -            if (!g_glContext) return 0;
@@ -4170,16 +6381,67 @@ index d57d4fd3..599d12e2 100644
              U64 err = 0;
              GL_MT(err = glGetError());
              // Log the first handful of NONZERO GL errors with the recent fnId
-@@ -1869,7 +2156,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1434,6 +1841,25 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+                 // skip the GL call; for everything else, query then SWALLOW any
+                 // error so it can't pollute wined3d's own glGetError checks.
+                 bool handled = true;
++                int cachedCount = 1;
++                switch (pname) {
++                    case 0x0BA2 /*GL_VIEWPORT*/:
++                        v[0] = g_curVp[0]; v[1] = g_curVp[1]; v[2] = g_curVp[2]; v[3] = g_curVp[3];
++                        cachedCount = 4;
++                        break;
++                    case 0x8CA6 /*GL_FRAMEBUFFER_BINDING*/:      v[0] = (GLint)g_guestDrawFbo; break;
++                    case 0x8CAA /*GL_READ_FRAMEBUFFER_BINDING*/: v[0] = (GLint)g_guestReadFbo; break;
++                    case 0x8894 /*GL_ARRAY_BUFFER_BINDING*/:     v[0] = (GLint)g_arrayBuf; break;
++                    case 0x8895 /*GL_ELEMENT_ARRAY_BUFFER_BINDING*/: v[0] = (GLint)curClientVao().elemBuf; break;
++                    case 0x8B8D /*GL_CURRENT_PROGRAM*/:          v[0] = (GLint)g_currentProgram; break;
++                    case 0x84E0 /*GL_ACTIVE_TEXTURE*/:           v[0] = (GLint)(0x84C0 + g_activeUnit); break;
++                    case 0x8069 /*GL_TEXTURE_BINDING_2D*/:       v[0] = (GLint)boundTexture(GL_TEXTURE_2D); break;
++                    case 0x8514 /*GL_TEXTURE_BINDING_CUBE_MAP*/: v[0] = (GLint)boundTexture(GL_TEXTURE_CUBE_MAP); break;
++                    case 0x85B5 /*GL_VERTEX_ARRAY_BINDING*/:     v[0] = (GLint)g_curVao; break;
++                    default: handled = false; break;
++                }
++                if (handled) { cpu->memory->memcpyToGuest(args.a[1], v, sizeof(GLint) * cachedCount); return 0; }
++                handled = true;
+                 switch (pname) {
+                     case 0x0D31 /*GL_MAX_LIGHTS*/:               v[0] = 8; break;
+                     case 0x0D32 /*GL_MAX_CLIP_PLANES*/:          v[0] = 6; break;
+@@ -1557,7 +1983,8 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+ #ifdef __EMSCRIPTEN__
+                 // Single cross-thread hop: replay the whole primitive block.
+                 GLenum mode = g_immMode;
+-                glOnMain([&]{
++                auto immOps = std::make_shared<std::vector<ImmOp>>(g_immOps);
++                glOnMainAsync([mode, immOps]{
+                     // Keep drawing targeted at our depth-equipped offscreen FBO.
+                     // glemu's LEGACY_GL_EMULATION shader flush (and Emscripten's
+                     // offscreen-backbuffer machinery) can rebind the framebuffer
+@@ -1604,7 +2031,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+                         });
+                     }
+                     glBegin(mode);
+-                    replayImmBlock(g_immOps);
++                    replayImmBlock(*immOps);
+                     glEnd();
+                     // TEMP one-shot depth diagnostic (gated on BW64_GLTRACE): report
+                     // the actual depth state on the bound FBO at draw time so we can
+@@ -1869,7 +2296,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              return 0;
          }
          case GL64_fn_glUseProgram:
 -            if (g_glContext) { GLuint p=(GLuint)ai(args,0); GL_MT(glUseProgram(p)); }
-+            if (g_glContext) { GLuint p=(GLuint)ai(args,0); GL_MT_ASYNC(glUseProgram(p)); }
++            if (g_glContext) {
++                GLuint p=(GLuint)ai(args,0);
++                if (p != g_currentProgram) {
++                    g_currentProgram = p;
++                    GL_MT_ASYNC(glUseProgram(p));
++                }
++            }
              return 0;
          case GL64_fn_glDeleteProgram:
              // DEFER (no-op), same reasoning as glDeleteShader: the delete can reach
-@@ -1898,19 +2185,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1898,19 +2331,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- uniforms ---
          case GL64_fn_glUniform1i:
@@ -4204,7 +6466,7 @@ index d57d4fd3..599d12e2 100644
              return 0;
          case GL64_fn_glUniform1fv: case GL64_fn_glUniform2fv:
          case GL64_fn_glUniform3fv: case GL64_fn_glUniform4fv: {
-@@ -1919,15 +2206,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1919,15 +2352,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                              fnId==GL64_fn_glUniform3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -4233,7 +6495,7 @@ index d57d4fd3..599d12e2 100644
                  }
              }
              return 0;
-@@ -1936,10 +2227,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1936,10 +2373,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[2]) {
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -4248,7 +6510,7 @@ index d57d4fd3..599d12e2 100644
                  }
              }
              return 0;
-@@ -1951,14 +2242,18 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1951,14 +2388,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  int dim = fnId==GL64_fn_glUniformMatrix2fv?2 : fnId==GL64_fn_glUniformMatrix3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 1024) {
@@ -4259,10 +6521,20 @@ index d57d4fd3..599d12e2 100644
 -                        case 2: GL_MT(glUniformMatrix2fv(loc, n, tr, p)); break;
 -                        case 3: GL_MT(glUniformMatrix3fv(loc, n, tr, p)); break;
 -                        default: GL_MT(glUniformMatrix4fv(loc, n, tr, p)); break;
--                    }
++                    GLint loc=(GLint)ai(args,0); GLboolean tr=(GLboolean)ai(args,2);
++                    if (dim == 4 && n == 1 && !tr) {
++                        float m[16];
++                        cpu->memory->memcpyFromGuest(m, args.a[3], sizeof(m));
++                        U64 key = ((U64)g_currentProgram << 32) | (U32)loc;
++                        static std::unordered_map<U64, std::vector<float>> cache;
++                        auto it = cache.find(key);
++                        if (it != cache.end() && it->second.size() == 16 && memcmp(it->second.data(), m, sizeof(m)) == 0)
++                            return 0;
++                        auto& slot = cache[key];
++                        slot.assign(m, m + 16);
+                     }
 +                    auto v = std::make_shared<std::vector<float>>((size_t)n * dim * dim);
 +                    cpu->memory->memcpyFromGuest(v->data(), args.a[3], (U64)v->size()*4);
-+                    GLint loc=(GLint)ai(args,0); GLboolean tr=(GLboolean)ai(args,2);
 +                    size_t bytes = v->size() * 4;
 +                    glOnMainAsync([dim, loc, n, tr, v]{
 +                        const float* p = v->data();
@@ -4275,12 +6547,22 @@ index d57d4fd3..599d12e2 100644
                  }
              }
              return 0;
-@@ -1974,21 +2269,21 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1972,23 +2424,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+         case GL64_fn_glBindBuffer:
+             if (g_glContext) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint buf = (GLuint)ai(args,1);
-                 if (tgt == GL_ARRAY_BUFFER) g_arrayBuf = buf;
-                 else if (tgt == GL_ELEMENT_ARRAY_BUFFER) curClientVao().elemBuf = buf;
+-                if (tgt == GL_ARRAY_BUFFER) g_arrayBuf = buf;
+-                else if (tgt == GL_ELEMENT_ARRAY_BUFFER) curClientVao().elemBuf = buf;
 -                GL_MT(glBindBuffer(tgt, buf));
-+                GL_MT_ASYNC(glBindBuffer(tgt, buf));
++                bool redundant = false;
++                if (tgt == GL_ARRAY_BUFFER) {
++                    redundant = g_arrayBuf == buf;
++                    g_arrayBuf = buf;
++                } else if (tgt == GL_ELEMENT_ARRAY_BUFFER) {
++                    redundant = curClientVao().elemBuf == buf;
++                    curClientVao().elemBuf = buf;
++                }
++                if (!redundant) GL_MT_ASYNC(glBindBuffer(tgt, buf));
              }
              return 0;
          case GL64_fn_glBufferData: {
@@ -4304,7 +6586,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          }
-@@ -1996,10 +2291,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1996,10 +2454,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[3]) {
                  GLsizeiptr size = (GLsizeiptr)args.a[2];
                  if (size > 0) {
@@ -4321,25 +6603,45 @@ index d57d4fd3..599d12e2 100644
                  }
              }
              return 0;
-@@ -2015,14 +2312,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2014,15 +2474,23 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+         case GL64_fn_glEnableVertexAttribArray:
              if (g_glContext) {
                  GLuint idx = (GLuint)ai(args,0);
-                 if (idx < 16) curClientVao().a[idx].enabled = true;
+-                if (idx < 16) curClientVao().a[idx].enabled = true;
 -                GL_MT(glEnableVertexAttribArray(idx));
-+                GL_MT_ASYNC(glEnableVertexAttribArray(idx));
++                bool redundant = false;
++                if (idx < 16) {
++                    redundant = curClientVao().a[idx].enabled;
++                    curClientVao().a[idx].enabled = true;
++                }
++                if (!redundant) GL_MT_ASYNC(glEnableVertexAttribArray(idx));
              }
              return 0;
          case GL64_fn_glDisableVertexAttribArray:
              if (g_glContext) {
                  GLuint idx = (GLuint)ai(args,0);
-                 if (idx < 16) curClientVao().a[idx].enabled = false;
+-                if (idx < 16) curClientVao().a[idx].enabled = false;
 -                GL_MT(glDisableVertexAttribArray(idx));
-+                GL_MT_ASYNC(glDisableVertexAttribArray(idx));
++                bool redundant = false;
++                if (idx < 16) {
++                    redundant = !curClientVao().a[idx].enabled;
++                    curClientVao().a[idx].enabled = false;
++                }
++                if (!redundant) GL_MT_ASYNC(glDisableVertexAttribArray(idx));
              }
              return 0;
          case GL64_fn_glVertexAttribPointer: {
-@@ -2040,7 +2337,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2035,12 +2503,16 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+                 U64 ptr = args.a[5];
+                 if (idx < 16) {
+                     ClientAttrib& c = curClientVao().a[idx];
++                    bool redundant = c.hostSet && c.hostBuf == g_arrayBuf && c.hostPtr == ptr &&
++                                     c.size == sz && c.type == ty && c.norm == nm && c.stride == st;
+                     c.ptr = (!g_arrayBuf && ptr) ? ptr : 0;
+                     c.size = sz; c.type = ty; c.norm = nm; c.stride = st;
                      if (c.ptr) return 0;
++                    if (redundant) return 0;
++                    c.hostSet = true; c.hostBuf = g_arrayBuf; c.hostPtr = ptr;
                  }
                  const void* off = (const void*)(uintptr_t)ptr;
 -                GL_MT(glVertexAttribPointer(idx, sz, ty, nm, st, off));
@@ -4347,7 +6649,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          }
-@@ -2048,13 +2345,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2048,13 +2520,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[1]) genObjects(cpu, args, GenKind::VertexArray);
              return 0;
          case GL64_fn_glBindVertexArray:
@@ -4363,7 +6665,7 @@ index d57d4fd3..599d12e2 100644
              return 0;
  
          // --- draws --- (bind our depth-equipped offscreen FBO first, like glEnd)
-@@ -2062,7 +2359,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2062,7 +2534,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum mode=(GLenum)ai(args,0); GLint first=(GLint)ai(args,1); GLsizei count=(GLsizei)ai(args,2);
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)first + (U64)count);
@@ -4372,7 +6674,7 @@ index d57d4fd3..599d12e2 100644
                                glDrawArrays(mode, first, count); });
                  g_glDrew = true;
              }
-@@ -2080,9 +2377,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2080,9 +2552,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      indices = nullptr;
                      if (hasClientAttribs()) uploadClientAttribs(cpu, (U64)maxIdx + 1);
                  }
@@ -4384,7 +6686,7 @@ index d57d4fd3..599d12e2 100644
                  g_glDrew = true;
              }
              return 0;
-@@ -2094,7 +2392,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2094,7 +2567,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  bool clientIdx = !curClientVao().elemBuf && args.a[5] && count > 0;
                  if (clientIdx) { uploadClientIndices(cpu, args.a[5], count, type); indices = nullptr; }
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)end + 1);
@@ -4393,7 +6695,7 @@ index d57d4fd3..599d12e2 100644
                                glDrawRangeElements(mode, start, end, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
                  g_glDrew = true;
-@@ -2124,7 +2422,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2124,7 +2597,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint fb = (GLuint)ai(args,1);
                  if (tgt != GL_READ_FRAMEBUFFER) g_guestDrawFbo = fb;
                  if (tgt != GL_DRAW_FRAMEBUFFER) g_guestReadFbo = fb;
@@ -4402,7 +6704,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          case GL64_fn_glCheckFramebufferStatus: {
-@@ -2282,57 +2580,69 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2282,57 +2755,73 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- modern state ---
          case GL64_fn_glBlendFunc:
@@ -4462,6 +6764,10 @@ index d57d4fd3..599d12e2 100644
 +            if (g_glContext) {
 +                GLint sx = (GLint)ai(args,0), sy = (GLint)ai(args,1);
 +                GLsizei sw = (GLsizei)ai(args,2), sh = (GLsizei)ai(args,3);
++                g_guestScissorExplicit = true;
++                static std::atomic<int> scLog{0};
++                if (scLog.fetch_add(1, std::memory_order_relaxed) < 30)
++                    klog_fmt("gl64 scissor x=%d y=%d %dx%d guestFbo=%u", (int)sx, (int)sy, (int)sw, (int)sh, (unsigned)g_guestDrawFbo);
 +                if (g_guestDrawFbo == 0 && g_guestW > 0 && g_guestH > 0 && (g_drawW != g_guestW || g_drawH != g_guestH)) {
 +                    double rx = (double)g_drawW / g_guestW;
 +                    double ry = (double)g_drawH / g_guestH;
@@ -4489,7 +6795,7 @@ index d57d4fd3..599d12e2 100644
              return 0;
          case GL64_fn_glPixelStorei:
              if (g_glContext) {
-@@ -2349,11 +2659,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2349,19 +2838,22 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      case GL_PACK_SKIP_PIXELS: g_pack.skipPixels = v; return 0;
                      case GL_PACK_ALIGNMENT: g_pack.alignment = v; return 0;
                  }
@@ -4503,25 +6809,35 @@ index d57d4fd3..599d12e2 100644
              return 0;
  
          // --- textures (modern) ---
-@@ -2361,7 +2671,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+         case GL64_fn_glActiveTexture:
              if (g_glContext) {
                  GLenum unit = (GLenum)ai(args,0);
-                 g_activeUnit = unit - GL_TEXTURE0;
+-                g_activeUnit = unit - GL_TEXTURE0;
 -                GL_MT(glActiveTexture(unit));
-+                GL_MT_ASYNC(glActiveTexture(unit));
++                GLuint newUnit = unit - GL_TEXTURE0;
++                if (newUnit != g_activeUnit) {
++                    g_activeUnit = newUnit;
++                    GL_MT_ASYNC(glActiveTexture(unit));
++                }
              }
              return 0;
          case GL64_fn_glGenTextures:
-@@ -2372,7 +2682,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2370,9 +2862,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+         case GL64_fn_glBindTexture:
+             if (g_glContext) {
                  GLenum tgt = hostTexTarget((GLenum)ai(args,0)); GLuint tex = (GLuint)ai(args,1);
-                 if (g_activeUnit < 32 && (tgt == GL_TEXTURE_2D || tgt == GL_TEXTURE_CUBE_MAP))
-                     g_boundTex[g_activeUnit][tgt == GL_TEXTURE_CUBE_MAP ? 1 : 0] = tex;
+-                if (g_activeUnit < 32 && (tgt == GL_TEXTURE_2D || tgt == GL_TEXTURE_CUBE_MAP))
+-                    g_boundTex[g_activeUnit][tgt == GL_TEXTURE_CUBE_MAP ? 1 : 0] = tex;
 -                GL_MT(glBindTexture(tgt, tex));
-+                GL_MT_ASYNC(glBindTexture(tgt, tex));
++                bool tracked = g_activeUnit < 32 && (tgt == GL_TEXTURE_2D || tgt == GL_TEXTURE_CUBE_MAP);
++                int slot = tgt == GL_TEXTURE_CUBE_MAP ? 1 : 0;
++                bool redundant = tracked && g_boundTex[g_activeUnit][slot] == tex;
++                if (tracked) g_boundTex[g_activeUnit][slot] = tex;
++                if (!redundant) GL_MT_ASYNC(glBindTexture(tgt, tex));
              }
              return 0;
          case GL64_fn_glDeleteTextures:
-@@ -2386,13 +2696,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2386,13 +2880,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glTexParameteri:
              if (g_glContext) {
                  GLenum pn = (GLenum)ai(args,1);
@@ -4537,7 +6853,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          case GL64_fn_glTexImage2D: {
-@@ -2406,22 +2716,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2406,22 +2900,26 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      if (conv) g_texConv[tex] = TexConv{true, forceAlpha};
                      else g_texConv.erase(tex);
                  }
@@ -4571,7 +6887,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          }
-@@ -2434,32 +2748,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2434,32 +2932,41 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      auto it = g_texConv.find(boundTexture(tgt));
                      if (it != g_texConv.end()) tc = it->second;
                      bool conv = tc.converted || uploadNeedsConvert(GL_RGBA8, fmt, type);
@@ -4624,7 +6940,7 @@ index d57d4fd3..599d12e2 100644
              }
              return 0;
          }
-@@ -2609,4 +2932,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
+@@ -2609,4 +3116,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
      return glBridgeImpl(&ctx, fnId, argsAddr);
  }
  
@@ -4679,8 +6995,91 @@ index 84321a79..fa5d287b 100644
      KNativeSystem::initWindow(this->screenCx, this->screenCy, this->screenBpp, this->sdlScaleX, this->sdlScaleY, this->sdlScaleQuality, this->sdlFullScreen, this->vsync);
  #ifdef BOXEDWINE_GUEST_X64
      // Wire the in-process X11 server's PutImage output to a host SDL window
+diff --git a/source/x11/xrandr.cpp b/source/x11/xrandr.cpp
+index 60f524fa..8945eeb9 100644
+--- a/source/x11/xrandr.cpp
++++ b/source/x11/xrandr.cpp
+@@ -89,52 +89,42 @@ U32 XrrGetSizes(KThread* thread, const DisplayDataPtr& data, U32 screen, U32 cou
+     }
+     U32 desktopCx = 0;
+     U32 desktopCy = 0;
+-    U32 count = 3;
+     KNativeSystem::getScreenDimensions(&desktopCx, &desktopCy);
+ 
+-    if (desktopCx > 1600) {
+-        count++;
+-    }
+-    if (desktopCx && desktopCx > 1600 && desktopCy > 1200) {
+-        count++;
++    if (const char* envSize = getenv("BW64_SCREEN_SIZE")) {
++        int ew = 0, eh = 0;
++        if (sscanf(envSize, "%dx%d", &ew, &eh) == 2 && ew >= 640 && ew <= 3840 && eh >= 480 && eh <= 2160) {
++            desktopCx = (U32)ew;
++            desktopCy = (U32)eh;
++        }
+     }
+-    if (desktopCx && desktopCx > 1280 && desktopCy > 1024) {
+-        count++;
++
++    std::vector<std::pair<U32, U32>> modes;
++    auto addMode = [&modes](U32 cx, U32 cy) {
++        for (const auto& mode : modes) {
++            if (mode.first == cx && mode.second == cy) {
++                return;
++            }
++        }
++        modes.push_back({cx, cy});
++    };
++    if (desktopCx && desktopCy) {
++        addMode(desktopCx, desktopCy);
++    } else {
++        addMode(1024, 768);
+     }
++
++    U32 count = (U32)modes.size();
+     U32 sizes = thread->process->alloc(thread, sizeof(XRRScreenSize) * count);
+-    
++
+     data->xrrData->sizesAddress = sizes;
+     data->xrrData->sizesCount = count;
+-    if (desktopCx > 1600) {
+-        memory->writed(sizes, desktopCx); sizes += 4;
+-        memory->writed(sizes, desktopCy); sizes += 4;
+-        memory->writed(sizes, 0); sizes += 4;
+-        memory->writed(sizes, 0); sizes += 4;
+-    }
+-    if (desktopCx && desktopCx > 1600 && desktopCy > 1200) {
+-        memory->writed(sizes, 1600); sizes += 4;
+-        memory->writed(sizes, 1200); sizes += 4;
+-        memory->writed(sizes, 0); sizes += 4;
+-        memory->writed(sizes, 0); sizes += 4;
+-    }
+-    if (desktopCx && desktopCx > 1280 && desktopCy > 1024) {
+-        memory->writed(sizes, 1280); sizes += 4;
+-        memory->writed(sizes, 1024); sizes += 4;
++    for (const auto& mode : modes) {
++        memory->writed(sizes, mode.first); sizes += 4;
++        memory->writed(sizes, mode.second); sizes += 4;
+         memory->writed(sizes, 0); sizes += 4;
+         memory->writed(sizes, 0); sizes += 4;
+     }
+-    memory->writed(sizes, 1024); sizes += 4;
+-    memory->writed(sizes, 768); sizes += 4;
+-    memory->writed(sizes, 0); sizes += 4;
+-    memory->writed(sizes, 0); sizes += 4;
+-    memory->writed(sizes, 800); sizes += 4;
+-    memory->writed(sizes, 600); sizes += 4;
+-    memory->writed(sizes, 0); sizes += 4;
+-    memory->writed(sizes, 0); sizes += 4;
+-    memory->writed(sizes, 640); sizes += 4;
+-    memory->writed(sizes, 480); sizes += 4;
+-    memory->writed(sizes, 0); sizes += 4;
+-    memory->writed(sizes, 0);
+     if (countAddress) {
+         memory->writed(countAddress, data->xrrData->sizesCount);
+     }
 diff --git a/source/x11wire/xwireconnection.cpp b/source/x11wire/xwireconnection.cpp
-index 9a445f29..08406c6b 100644
+index 9a445f29..476d5ff0 100644
 --- a/source/x11wire/xwireconnection.cpp
 +++ b/source/x11wire/xwireconnection.cpp
 @@ -432,6 +432,13 @@ void XWireConnection::doHandshake() {
@@ -4697,7 +7096,44 @@ index 9a445f29..08406c6b 100644
      rootWindow   = 0x00000260;   // arbitrary, in the server-owned id space
      rootVisual   = 0x00000021;
      rootColormap = 0x00000020;
-@@ -1950,6 +1957,7 @@ void XWireConnection::processOneRequest(const uint8_t* req, uint32_t len) {
+@@ -528,8 +535,8 @@ void XWireConnection::doHandshake() {
+     }
+ 
+     handshakeDone = true;
+-    klog_fmt("XWire: handshake complete (vendor=%s root=0x%x visual=0x%x), %d body bytes",
+-             vendor, rootWindow, rootVisual, (int)body.size());
++    klog_fmt("XWire: handshake complete (vendor=%s root=0x%x visual=0x%x size=%dx%d), %d body bytes",
++             vendor, rootWindow, rootVisual, (int)screenWidth, (int)screenHeight, (int)body.size());
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -566,10 +573,8 @@ void XWireConnection::processOneRequest(const uint8_t* req, uint32_t len) {
+                 std::lock_guard<std::mutex> lk(srv.regMutex);
+                 srv.windows[wid] = w;
+             }
+-            if (getenv("BW64_XWIRE")) {
+-                klog_fmt("XWire: CreateWindow wid=0x%x parent=0x%x %dx%d (base=0x%x)",
+-                         (int)wid, (int)w.parent, (int)w.width, (int)w.height, (int)clientIdBase);
+-            }
++            klog_fmt("XWire: CreateWindow wid=0x%x parent=0x%x %dx%d (base=0x%x)",
++                     (int)wid, (int)w.parent, (int)w.width, (int)w.height, (int)clientIdBase);
+             break;
+         }
+         case X_ChangeWindowAttributes: {
+@@ -799,10 +804,8 @@ void XWireConnection::processOneRequest(const uint8_t* req, uint32_t len) {
+                     cw = it->second.width  ? it->second.width  : screenWidth;
+                     ch = it->second.height ? it->second.height : screenHeight;
+                     have = true;
+-                    if (getenv("BW64_XWIRE")) {
+-                        klog_fmt("XWire: ConfigureWindow wid=0x%x -> x=%d y=%d %dx%d",
+-                                 (int)wid, (int)cx, (int)cy, (int)cw, (int)ch);
+-                    }
++                    klog_fmt("XWire: ConfigureWindow wid=0x%x -> x=%d y=%d %dx%d",
++                             (int)wid, (int)cx, (int)cy, (int)cw, (int)ch);
+                 }
+             }
+             // Confirm the geometry back to winex11 with a ConfigureNotify — it
+@@ -1950,6 +1953,7 @@ void XWireConnection::processOneRequest(const uint8_t* req, uint32_t len) {
  }
  
  void XWireConnection::onData() {
@@ -4705,7 +7141,7 @@ index 9a445f29..08406c6b 100644
      const std::shared_ptr<XWireServerSocket>& peer = serverPeer;
      if (!peer) return;
  
-@@ -2015,6 +2023,25 @@ void XWireConnection::onData() {
+@@ -2015,6 +2019,25 @@ void XWireConnection::onData() {
      flushReplies();
  }
  
@@ -4731,7 +7167,7 @@ index 9a445f29..08406c6b 100644
  // Drain host input from the sink and emit X11 input events to the focused
  // (presented) window, honoring its event mask. Called on the guest thread from
  // onData(). Only the connection that OWNS the presented window (its id falls in
-@@ -2028,6 +2055,12 @@ void XWireConnection::deliverInputEvents() {
+@@ -2028,6 +2051,12 @@ void XWireConnection::deliverInputEvents() {
      {
          std::lock_guard<std::mutex> lk(srv.regMutex);
          pw = srv.presentWindow;
@@ -4744,7 +7180,7 @@ index 9a445f29..08406c6b 100644
          if (!pw) return;
          // Owner check: the presented (base) window's id base must match ours, so
          // only one connection drains the shared host input queue.
-@@ -2110,7 +2143,7 @@ void XWireConnection::deliverInputEvents() {
+@@ -2110,7 +2139,7 @@ void XWireConnection::deliverInputEvents() {
              sendCrossing(target, true, (int16_t)local.x, (int16_t)local.y);
              enteredWindow = target;
          }

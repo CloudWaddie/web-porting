@@ -79,8 +79,106 @@
          } else {
              // Bare wine64 --version (correctness boot, no prefix needed).
              args.push("-env", "WINEDLLPATH=/usr/lib/x86_64-linux-gnu/wine");
-@@ -353,8 +363,8 @@
+@@ -350,11 +360,106 @@
+         });
+     }
+ 
++    // Geometry Dash chooses its startup render size through a fixed resolution
++    // table. The app zip stores GeometryDash.exe uncompressed so we can retune
++    // table entry 27 (normally 3840x2160) to the exact host aspect, force the
++    // startup lookup to that entry, and force the windowed resolution path. Offsets are file offsets in GeometryDash.exe
++    // 2.2074 and are verified against the original bytes before patching.
++    function patchGeometryDashResolution(bytes, sizeText) {
++        var m = /^(\d+)x(\d+)$/.exec(sizeText || "");
++        if (!m) return bytes;
++        var width = Math.max(1, Math.min(3840, Number(m[1]) | 0));
++        var height = Math.max(1, Math.min(2160, Number(m[2]) | 0));
++        var name = "home/username/toolkit-app/GeometryDash.exe";
++        var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
++        var decoder = new TextDecoder();
++        var header = -1, exe = 0;
++        for (var p = 0; p + 30 < bytes.length;) {
++            if (view.getUint32(p, true) !== 0x04034b50) break;
++            var compression = view.getUint16(p + 8, true);
++            var compressedSize = view.getUint32(p + 18, true);
++            var nameLen = view.getUint16(p + 26, true);
++            var extraLen = view.getUint16(p + 28, true);
++            var dataStart = p + 30 + nameLen + extraLen;
++            var entryName = decoder.decode(bytes.subarray(p + 30, p + 30 + nameLen));
++            if (entryName === name) {
++                if (compression !== 0) {
++                    console.log("GeometryDash.exe is compressed; dynamic resolution patch skipped");
++                    return bytes;
++                }
++                header = p;
++                exe = dataStart;
++                break;
++            }
++            if (!compressedSize) break;
++            p = dataStart + compressedSize;
++        }
++        if (header < 0) return bytes;
++        var forceOff = exe + 0x9744f;
++        var originalForce = [0x44, 0x8b, 0x83, 0x40, 0x04, 0x00, 0x00];
++        var patchedForce = [0x41, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x90];
++        var forceMatches = true, alreadyPatched = true;
++        for (var k = 0; k < 7; k++) {
++            if (bytes[forceOff + k] !== originalForce[k]) forceMatches = false;
++            if (bytes[forceOff + k] !== patchedForce[k]) alreadyPatched = false;
++        }
++        if (!forceMatches && !alreadyPatched) {
++            console.log("GeometryDash.exe startup resolution bytes did not match; patch skipped");
++            return bytes;
++        }
++        for (var q = 0; q < 7; q++) bytes[forceOff + q] = patchedForce[q];
++        var branchOff = exe + 0x9728d;
++        var originalBranch = [0x0f, 0x85, 0x50, 0x01, 0x00, 0x00];
++        var patchedBranch = [0xe9, 0x51, 0x01, 0x00, 0x00, 0x90];
++        var branchMatches = true, branchAlready = true;
++        for (var qb = 0; qb < 6; qb++) {
++            if (bytes[branchOff + qb] !== originalBranch[qb]) branchMatches = false;
++            if (bytes[branchOff + qb] !== patchedBranch[qb]) branchAlready = false;
++        }
++        if (!branchMatches && !branchAlready) {
++            console.log("GeometryDash.exe startup resolution branch did not match; patch skipped");
++            return bytes;
++        }
++        for (var qc = 0; qc < 6; qc++) bytes[branchOff + qc] = patchedBranch[qc];
++        // Keep resolution index 8 (the verified HD/full-fill path), but retarget
++        // its two movss loads to the otherwise-unused 3840x2160 constants. This
++        // avoids patching shared 1280/720 constants or taking input27 behavior.
++        var heightLoad = exe + 0x2870d2;
++        var widthLoad = exe + 0x2870dd;
++        var originalHeightLoad = [0xf3, 0x0f, 0x10, 0x15, 0xa2, 0xdd, 0x5a, 0x00];
++        var patchedHeightLoad = [0xf3, 0x0f, 0x10, 0x15, 0x3a, 0xde, 0x5a, 0x00];
++        var originalWidthLoad = [0xf3, 0x0f, 0x10, 0x0d, 0xdf, 0xdd, 0x5a, 0x00];
++        var patchedWidthLoad = [0xf3, 0x0f, 0x10, 0x0d, 0x63, 0xde, 0x5a, 0x00];
++        var heightLoadMatches = true, heightLoadPatched = true;
++        var widthLoadMatches = true, widthLoadPatched = true;
++        for (var ql = 0; ql < 8; ql++) {
++            if (bytes[heightLoad + ql] !== originalHeightLoad[ql]) heightLoadMatches = false;
++            if (bytes[heightLoad + ql] !== patchedHeightLoad[ql]) heightLoadPatched = false;
++            if (bytes[widthLoad + ql] !== originalWidthLoad[ql]) widthLoadMatches = false;
++            if (bytes[widthLoad + ql] !== patchedWidthLoad[ql]) widthLoadPatched = false;
++        }
++        if ((!heightLoadMatches && !heightLoadPatched) || (!widthLoadMatches && !widthLoadPatched)) {
++            console.log("GeometryDash.exe resolution load bytes did not match; patch skipped");
++            return bytes;
++        }
++        for (var qr = 0; qr < 8; qr++) {
++            bytes[heightLoad + qr] = patchedHeightLoad[qr];
++            bytes[widthLoad + qr] = patchedWidthLoad[qr];
++        }
++        view.setFloat32(exe + 0x834314, height, true);
++        view.setFloat32(exe + 0x834348, width, true);
++        console.log("Geometry Dash startup resolution patched to " + width + "x" + height);
++        return bytes;
++    }
++
      function dropBytesIntoVfs(name, bytes) {
++        if (localBoot && localBoot.dynamicResolution && name === APP_ZIP) {
++            bytes = patchGeometryDashResolution(bytes, localBoot.screenSize);
++        }
          return whenFsReady().then(function (r) {
              try {
 -                if (r.fs) r.fs.createDataFile("/", name, bytes, true, true);
@@ -90,7 +188,7 @@
              } catch (e) {
                  console.log("createDataFile " + name + " failed: " + e);
                  throw e;
-@@ -390,40 +400,49 @@
+@@ -390,40 +495,49 @@
          return fetchChunkedBytes(name, onProgress);
      }
  
@@ -172,7 +270,7 @@
      }
  
      // --- start the rootfs downloads ------------------------------------------
-@@ -439,6 +458,7 @@
+@@ -439,6 +553,7 @@
          if (LAZY) names = [GLIBC_ZIP]; // wine64.zip mounts lazily from its URL
          if (USE_PREFIX) names.push(PREFIX_ZIP);
          if (EXTRA_ZIP) names.push(EXTRA_ZIP);
@@ -180,7 +278,7 @@
          return names;
      }
  
-@@ -448,7 +468,7 @@
+@@ -448,7 +563,7 @@
      // split parts via the manifest (GitHub Pages). URLs are absolutized because
      // the sync XHR runs on pthread workers whose base URL is not the page's.
      function resolveLazyWineSpec() {
@@ -189,7 +287,7 @@
              lazySpecFor(WINE32_ZIP).catch(function () { return null; });
          var w64 = LAZY ? lazySpecFor(WINE_ZIP) : Promise.resolve(null);
          return Promise.all([w64, w32]).then(function (specs) {
-@@ -510,7 +530,12 @@
+@@ -510,7 +625,12 @@
          if (!zipDownloads) zipDownloads = {};
          neededZips().forEach(function (name) {
              if (zipDownloads[name]) return; // already in flight / cached
@@ -203,7 +301,7 @@
              // Swallow here only to avoid unhandled-rejection console noise before
              // loadFilesystem chains on; IT surfaces the error to the user.
              zipDownloads[name].catch(function () {});
-@@ -1002,6 +1027,17 @@
+@@ -1002,6 +1122,17 @@
          if (document.fullscreenElement) { document.exitFullscreen(); return; }
          if (el && el.requestFullscreen) el.requestFullscreen().catch(function (e) { console.log("fullscreen: " + e); });
      };
@@ -221,7 +319,7 @@
      window.bw64LockMouse = function () {
          var c = document.getElementById("canvas");
          if (c && c.requestPointerLock) c.requestPointerLock();
-@@ -1110,7 +1146,7 @@
+@@ -1110,7 +1241,7 @@
          Promise.all(names.map(function (name) { return downloads[name]; }))
              .then(function (allBytes) {
                  // createDataFile is synchronous-cheap; do them in order. After a
@@ -230,11 +328,12 @@
                  // DROP the JS-side Uint8Array (M8): startZipDownloads kept it as
                  // an in-page-relaunch cache, but that doubled peak memory — each
                  // ~50-196MB zip was resident BOTH in MEMFS and in zipDownloads.
-@@ -1193,15 +1229,25 @@
+@@ -1193,15 +1324,26 @@
          window.Module = {
              arguments: [],
              canvas: canvas,
 +            locateFile: localBoot ? (path) => BASE + path : undefined,
++            ENV: (localBoot && localBoot.screenSize) ? { BW64_SCREEN_SIZE: localBoot.screenSize } : {},
              preRun: [function () {
                  // Inside preRun the `Module` identifier is the LIVE Emscripten
                  // module (the one that actually owns FS / run dependencies), which
@@ -257,7 +356,7 @@
                  // ?ripsample=1 turns on the guest RIP sampler + heartbeat (every ~2s
                  // dump each live thread's instruction-delta + rip + module) — used to
                  // locate where the D3D Present() thread spins/blocks. Off by default.
-@@ -1242,7 +1288,7 @@
+@@ -1242,7 +1384,7 @@
              var s = document.createElement("script");
              s.id = "boxedwine64-module-script";
              s.async = true;
@@ -266,7 +365,7 @@
              document.body.appendChild(s);
          }
          if (window.crossOriginIsolated || typeof window.crossOriginIsolated === "undefined") {
-@@ -1298,6 +1344,9 @@
+@@ -1298,6 +1440,9 @@
      function sessionReady() {
          return callExport("bw64_session_ready", [], []) === 1;
      }
@@ -276,7 +375,7 @@
      function lastSpawnedPid() {
          return callExport("bw64_last_spawned_pid", [], []) || 0;
      }
-@@ -1531,7 +1580,7 @@
+@@ -1531,7 +1676,7 @@
      // it during preRun BEFORE wine boots — restored files are then part of the
      // very first VFS scan (no post-boot cache registration needed) and shadow
      // the zip contents naturally. ?persist=0 disables both halves.
