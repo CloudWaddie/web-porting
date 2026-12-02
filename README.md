@@ -17,6 +17,7 @@ Cave Story is Studio Pixel’s unmodified Japanese Windows release. The launcher
 
 ## Backends
 
+- **`.NET 8 WebAssembly + MonoGame`** (`engines/dotnet-monogame/`) executes unmodified .NET / MonoGame desktop games (such as Stardew Valley) natively in the browser at 60 FPS with no x86 emulation. A thin C#/.NET 8 Wasm host loads the game's managed assemblies dynamically alongside a native Emscripten C shim (`native/monogame_wasm_shim.c`, `native/lz4_mini.c`) providing SDL2, OpenGL-to-WebGL2 (including `glGetTexImage` FBO readback and GLSL ES 3.00 shader translation), single-threaded OpenAL-to-WebAudio, `dlopen`/`dlsym` symbol routing, LZ4 decompression, SkiaSharp WebAssembly, IndexedDB save persistence (`IDBFS`), chunked Cache Storage asset loading, and native-resolution fullscreen resizing.
 - **Boxedwine 26R1 and Wine 11** execute 32-bit Windows games. The single-threaded WebAssembly build works with ordinary static hosting. For compatible browsers, the presenter uploads each frame to a reusable WebGPU texture and submits at most one frame for each browser animation tick. Otherwise the SDL framebuffer is shown directly through Canvas 2D. Win32 drawing and x86 execution stay on the CPU. The FPS indicator counts guest framebuffer updates.
 - **Browser builds** use the existing game engine's web target. The Mindustry profile uses Mindustry 159.7 compiled with TeaVM and the Arc WebGL backend. The OpenTTD profile uses OpenTTD 15.3 compiled with Emscripten, OpenGFX, OpenSFX, and OpenMSX. The launcher hosts either as a local static frame. These profiles exercise browser-build packaging. They do not put Windows binaries through the Win32 engine.
 - **WebWindows** is the optional experimental backend for x64 executables and for 32-bit graphics APIs the Boxedwine build lacks. It translates x86/x64 code to WebAssembly. The current release has a 32-bit OpenGL-to-WebGL 2 bridge and a 32-bit Direct3D 8/9-to-WebGPU bridge. The x64 path supports Windows windows and software drawing. Its OpenGL, Direct3D, multithreading, and audio paths are incomplete. Successful rendering in one backend does not establish compatibility with another game.
@@ -44,6 +45,17 @@ Use stable Rust with the `wasm32-unknown-unknown` target to build that patch. **
 To try A.W.O.L., use the [developer's Windows download](https://shotsparkstudios.itch.io/awol), extract it, and select the folder and `awol.exe` in the experimental runner. The tested arguments were `-nosetup -cachesize 65536`. The current x64 backend uses software graphics and has no working audio driver.
 
 The tested Geometry Dash executable is x64 and imports OpenGL, FMOD, and the Steam API. The patched compiler can translate that executable. Running it through to gameplay still requires x64 thread scheduling, OpenGL, and audio support. Hollow Knight's PC build requires x64 and DirectX 10 and has yet to be tested.
+
+## Building the `.NET 8 Wasm + MonoGame` engine
+
+Install the .NET 8 SDK and the `wasm-tools` workload, then run:
+
+```sh
+dotnet workload install wasm-tools
+bash engines/dotnet-monogame/build.sh /path/to/output
+```
+
+The build writes `_framework/` and `main.js` into `/path/to/output/wwwroot/`. Import `bootMonoGame` from `main.js` and pass a `<canvas>`, a game archive URL (or chunked `.manifest.json`), optional `extraFiles`, entry assembly name, and `Game` type name. Saves written to `Environment.SpecialFolder.ApplicationData` persist automatically via Emscripten `IDBFS`.
 
 ## Optional Boxedwine64 setup
 
