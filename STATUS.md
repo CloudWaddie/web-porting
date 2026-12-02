@@ -4,7 +4,7 @@
 
 - The supplied x64 Windows build draws its original loading screen and main menu in Chromium without custom flags. Use the Boxedwine64 path in the README.
 - The framebuffer shim and Emscripten WebGL 2 shader fix are in the toolkit. A guest shader using `fwidth` failed before the change and compiled afterward.
-- The toolkit folder picker booted the supplied build from local files. The static staging command succeeded with the optional runtime.
+- The toolkit folder picker booted the supplied build from local files. The staged Geometry Dash library also served the engine and all four game archive parts to a fresh Chromium tab. The original executable drew its loading screen before the tab received any user activation.
 - Stereo audio opened in the test, with silence measured at the Web Audio destination. Gameplay, jumps, audible audio, and FPS still need verification.
 
 ## In progress
