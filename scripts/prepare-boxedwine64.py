@@ -58,8 +58,12 @@ def main():
         guest_shim = copy_patched(source, "boxedwine64-framebuffer.patch", stage, "tools/rootfs64/libgl64/libgl64.c")
         shutil.copyfile(source / "tools/rootfs64/libgl64/libgl64_stubs.h", guest_shim.with_name("libgl64_stubs.h"))
         library = stage / "libGL.so.1"
+        # The guest CPU implements the baseline x86-64 ISA through SSE4.2, but
+        # not AVX. Some host GCC builds otherwise use AVX when auto-vectorizing
+        # the shim's memset-like prologues, which kills the first glX call.
         subprocess.run([
             "x86_64-linux-gnu-gcc", "-shared", "-fPIC", "-O2", "-fvisibility=hidden",
+            "-march=x86-64", "-mno-avx", "-mno-avx2",
             "-nostdlib", "-ffreestanding", "-Wl,-soname,libGL.so.1", "-o", library, guest_shim,
         ], check=True)
         overlay = stage / "toolkit-gl-shim.zip"
