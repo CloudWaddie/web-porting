@@ -4,7 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${1:-$SCRIPT_DIR/dist}"
 
-dotnet publish "$SCRIPT_DIR/DotnetMonoGameHost.csproj" \
+# global.json pins the .NET 8 SDK; it is resolved from the working directory.
+cd "$SCRIPT_DIR"
+dotnet publish DotnetMonoGameHost.csproj \
   -c Release \
   -o "$OUT_DIR"
 
