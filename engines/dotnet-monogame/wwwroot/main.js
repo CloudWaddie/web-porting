@@ -137,11 +137,16 @@ export async function bootMonoGame({
   for (const extra of extraFiles) {
     const label = extra.label || extra.destPath;
     setStatus(`Downloading ${label}…`);
-    const bytes = await fetchAssetOrManifest(extra.url, cacheName, (loaded, total) => {
+    let bytes = await fetchAssetOrManifest(extra.url, cacheName, (loaded, total) => {
       setStatus(total > 0
         ? `Downloading ${label}… ${fmtMB(loaded)} / ${fmtMB(total)}`
         : `Downloading ${label}… ${fmtMB(loaded)}`);
     });
+    if (extra.gzip) {
+      setStatus(`Decompressing ${label}…`);
+      const buf = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+      bytes = new Uint8Array(buf);
+    }
     host.WriteFile(extra.destPath, bytes);
     console.log(`[main.js] Wrote ${extra.destPath} (${bytes.byteLength} bytes)`);
   }
