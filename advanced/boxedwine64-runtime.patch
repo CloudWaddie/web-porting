@@ -394,7 +394,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..3fb4c387 100644
+index f8d6017f..9cdcd99e 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -2180,7 +2180,7 @@ index f8d6017f..3fb4c387 100644
 +            prev = bp;
 +        } else {
 +            n = execBlock(*bp);
-+            if (bp->jitState == 0 && ++bp->execCount >= 0xFFFFFF) {
++            if (bp->jitState == 0 && ++bp->execCount >= 4096) {
 +                compileBlockToWasm(*bp);
 +            }
 +            prev = bp;
