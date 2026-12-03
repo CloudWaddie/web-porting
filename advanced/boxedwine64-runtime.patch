@@ -394,7 +394,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..9cdcd99e 100644
+index f8d6017f..6c0c0810 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -528,7 +528,70 @@ index f8d6017f..9cdcd99e 100644
      switch (cc & 0xF) {
          case 0x0: return (rflags & X64_OF) != 0;
          case 0x1: return (rflags & X64_OF) == 0;
-@@ -7633,7 +7644,8 @@ void CPU64::run() {
+@@ -2934,6 +2945,62 @@ dsp_43:
+         S64 step = (rflags & X64_DF) ? -(S64)size : (S64)size;
+         U64 count = (p.rep != 0) ? reg[X64_RCX].u64 : 1;
+         if (p.asize32) count &= 0xFFFFFFFFULL;
++        // REP MOVS/STOS are byte-at-a-time in the architectural description,
++        // but glibc uses them for very large memcpy/memset operations. Running
++        // that loop through the emulated memory accessors costs hundreds of
++        // millions of guest instructions during asset initialization. Use host
++        // bulk copies for the common forward/non-overlapping case; overlapping
++        // or backward copies keep the exact byte-loop semantics below.
++        if (p.rep != 0 && count > 16 && step > 0) {
++            U64 src = reg[X64_RSI].u64;
++            U64 dst = reg[X64_RDI].u64;
++            if (p.asize32) { src &= 0xFFFFFFFFULL; dst &= 0xFFFFFFFFULL; }
++            U64 bytes = count * size;
++            if (isStos) {
++                if (size == 1) {
++                    memory->memsetGuest(dst, reg[X64_RAX].u8, bytes);
++                } else {
++                    U64 unitBytes = bytes < 65536 ? bytes : 65536;
++                    std::vector<U8> fill((size_t)unitBytes);
++                    U64 val = (size == 2) ? reg[X64_RAX].u16
++                            : (size == 4) ? reg[X64_RAX].u32 : reg[X64_RAX].u64;
++                    for (U64 pos = 0; pos < unitBytes; pos += size) {
++                        std::memcpy(fill.data() + pos, &val, size);
++                    }
++                    U64 left = bytes, at = dst;
++                    while (left) {
++                        U64 chunk = left < unitBytes ? left : unitBytes;
++                        memory->memcpyToGuest(at, fill.data(), chunk);
++                        at += chunk;
++                        left -= chunk;
++                    }
++                }
++                reg[X64_RDI].setU64(reg[X64_RDI].u64 + bytes);
++                if (p.rep != 0) reg[X64_RCX].setU64(0);
++                rip += opOff + 1;
++                return opOff + 1;
++            }
++            bool overflow = src + bytes < src || dst + bytes < dst;
++            bool overlap = !overflow && src < dst + bytes && dst < src + bytes;
++            if (!overflow && !overlap) {
++                constexpr U64 BULK = 65536;
++                std::vector<U8> buf((size_t)(bytes < BULK ? bytes : BULK));
++                U64 left = bytes, sp = src, dp = dst;
++                while (left) {
++                    U64 chunk = left < BULK ? left : BULK;
++                    memory->memcpyFromGuest(buf.data(), sp, chunk);
++                    memory->memcpyToGuest(dp, buf.data(), chunk);
++                    sp += chunk;
++                    dp += chunk;
++                    left -= chunk;
++                }
++                reg[X64_RSI].setU64(reg[X64_RSI].u64 + bytes);
++                reg[X64_RDI].setU64(reg[X64_RDI].u64 + bytes);
++                reg[X64_RCX].setU64(0);
++                rip += opOff + 1;
++                return opOff + 1;
++            }
++        }
+         while (count--) {
+             U64 src = reg[X64_RSI].u64;
+             U64 dst = reg[X64_RDI].u64;
+@@ -7633,7 +7700,8 @@ void CPU64::run() {
          }
  #ifdef BOXEDWINE_BLOCK_EXEC
          {
@@ -538,7 +601,7 @@ index f8d6017f..9cdcd99e 100644
              if (bn) {
                  instructionCount += bn;
                  if (instructionCount >= nextPoll) {
-@@ -7688,17 +7700,224 @@ void CPU64::run() {
+@@ -7688,17 +7756,224 @@ void CPU64::run() {
  
  #ifdef BOXEDWINE_BLOCK_EXEC
  static std::atomic<U64> g_bsBuilt{0}, g_bsExec{0}, g_bsInsn{0}, g_bsTotal{0}, g_bsNextReport{100000000ULL};
@@ -763,7 +826,7 @@ index f8d6017f..9cdcd99e 100644
  bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmBytes, BRecipe& out) {
      U8 modrm = fetchByte(modrmAddr);
      U8 mod = (modrm >> 6) & 0x3;
-@@ -7746,6 +7965,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
+@@ -7746,6 +8021,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
          out.disp = (S32)fetchDword(modrmAddr + out.length);
          out.length += 4;
      }
@@ -773,7 +836,7 @@ index f8d6017f..9cdcd99e 100644
      return true;
  }
  
-@@ -7758,6 +7980,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
+@@ -7758,6 +8036,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
          m.rmIndex = r.rmIndex;
          return m;
      }
@@ -784,7 +847,7 @@ index f8d6017f..9cdcd99e 100644
      if (r.ripRel) {
          m.isRipRel = true;
          m.effAddr = r.ripTarget;
-@@ -7779,6 +8005,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7779,6 +8061,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (blockArenaCursor + BBLOCK_MAX_RECS > BBLOCK_ARENA_RECS) {
          blockArenaCursor = 0;
          blockEpoch++;                      // invalidates every existing block
@@ -793,7 +856,7 @@ index f8d6017f..9cdcd99e 100644
      }
      b.recOff = blockArenaCursor;
      BRec* recs = &blockArena[b.recOff];
-@@ -7795,19 +8023,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7795,19 +8079,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
          }
          rip = savedRip;
          U8 op = fetchByte(r + opOff);
@@ -816,7 +879,7 @@ index f8d6017f..9cdcd99e 100644
          // operand-size/rep). Conditions mirror the interpreter's 0F handlers.
          if (op == 0x0F) {
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -7816,27 +8042,118 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7816,27 +8098,118 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  ((op2 == 0x6F || op2 == 0x7F) && (p.osize16 || p.rep == 0xF3));
              bool sse66 = p.osize16 && !p.rep;
              int kind = -1;
@@ -939,7 +1002,7 @@ index f8d6017f..9cdcd99e 100644
              rec.len = (U8)(opOff + 1 + rec.mr.length);
          } else if (op <= 0x3D && ((op & 0x06) != 0x06) && (op & 0x7) <= 3) {
              U8 form = op & 0x7;
-@@ -7891,19 +8208,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7891,19 +8264,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  rec.len = (U8)(opOff + 5);
              }
          } else if (op == 0xF6 || op == 0xF7) {
@@ -986,7 +1049,7 @@ index f8d6017f..9cdcd99e 100644
          } else if (op == 0xFF) {
              if (!decodeModRMRecipe(r + opOff + 1, p, 0, rec.mr)) break;
              U8 sub = rec.mr.regField & 0x7;
-@@ -8042,6 +8375,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8042,6 +8431,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
              rec.kind = BK_MOVSXD;
              rec.sub = 4;
              rec.len = (U8)(opOff + 1 + rec.mr.length);
@@ -1021,7 +1084,7 @@ index f8d6017f..9cdcd99e 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8058,20 +8419,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8058,20 +8475,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (endOp < 512 && b.n < BBLOCK_MAX_RECS) {
          // the instruction at the end wasn't consumed (terminators did b.n++
          // AND advanced r, so only count when the last record isn't a Jcc)
@@ -1106,7 +1169,7 @@ index f8d6017f..9cdcd99e 100644
      b.epoch = blockEpoch;
      blockArenaCursor += b.n;
      blockStatsBuilt++;
-@@ -8085,79 +8505,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8085,79 +8561,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
@@ -1290,7 +1353,7 @@ index f8d6017f..9cdcd99e 100644
              S64 sa, sb;
              if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
              else { sa = (S64)a; sb = (S64)bv; }
-@@ -8170,45 +8668,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8170,45 +8724,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (overflow) rflags |= X64_CF | X64_OF;
              if (size == 4) reg[m.regField].setU32((U32)res);
              else reg[m.regField].setU64(res);
@@ -1350,7 +1413,7 @@ index f8d6017f..9cdcd99e 100644
              break;
          }
          case BK_MOV128_LD: {
-@@ -8216,10 +8712,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8216,10 +8768,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.regField] = xmm[m.rmIndex];
              } else {
@@ -1363,7 +1426,7 @@ index f8d6017f..9cdcd99e 100644
              break;
          }
          case BK_MOV128_ST: {
-@@ -8227,17 +8722,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8227,17 +8778,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.rmIndex] = xmm[m.regField];
              } else {
@@ -1384,7 +1447,7 @@ index f8d6017f..9cdcd99e 100644
              U64 dLo = xmm[m.regField].lo, dHi = xmm[m.regField].hi;
              switch (rec.sub) {
                  case 0x54: case 0xDB: xmm[m.regField].lo = dLo & srcLo;  xmm[m.regField].hi = dHi & srcHi;  break;
-@@ -8245,14 +8739,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8245,14 +8795,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
                  case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
                  default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
              }
@@ -1408,7 +1471,7 @@ index f8d6017f..9cdcd99e 100644
              U32 elemBits = rec.sub;
              U64 mask = (1ULL << elemBits) - 1;
              U64 outLo = 0, outHi = 0;
-@@ -8262,126 +8763,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8262,126 +8819,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              }
              xmm[m.regField].lo = outLo;
              xmm[m.regField].hi = outHi;
@@ -1975,7 +2038,7 @@ index f8d6017f..9cdcd99e 100644
  // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
  // totals at the run-loop poll cadence; a line is logged every ~100M guest
  // instructions (wine sessions are usually killed, so no atexit report).
-@@ -8389,17 +9290,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8389,17 +9346,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
  // (the "what to implement next" list), logged with the totals.
  
  void CPU64::blockStatsMaybeReport() {
@@ -1997,7 +2060,7 @@ index f8d6017f..9cdcd99e 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9309,183 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9365,183 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
