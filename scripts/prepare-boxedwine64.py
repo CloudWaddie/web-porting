@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -135,6 +136,31 @@ def main():
             total = 0
             for part in wine_parts:
                 total += part.stat().st_size
+            # Slim the logical Wine archive before re-splitting it. Geometry
+            # Dash uses OpenGL through cocos2d and never starts Wine's HTML,
+            # XML, MSI, Direct2D, or Direct3D helper stacks. Those DLL families
+            # account for roughly 58 MB of the compressed download and would
+            # otherwise be prefetched by the service worker even though the game
+            # cannot use them.
+            combined = stage / "wine64-combined.zip"
+            with combined.open("wb") as combined_out:
+                for part in wine_parts:
+                    with part.open("rb") as part_source:
+                        shutil.copyfileobj(part_source, combined_out)
+            slimmed = stage / "wine64-slim.zip"
+            unused_wine_dll = re.compile(
+                r"usr/lib/x86_64-linux-gnu/wine/x86_64-windows/"
+                r"(?:d3dx9_.*|d3dcompiler_.*|wined3d|mshtml|msxml\d*|jscript|quartz|msi|d2d1)\.dll$",
+                re.IGNORECASE,
+            )
+            with ZipFile(combined) as source_zip, ZipFile(slimmed, "w", compression=ZIP_DEFLATED, compresslevel=6) as output_zip:
+                for info in source_zip.infolist():
+                    if unused_wine_dll.match(info.filename):
+                        continue
+                    output_zip.writestr(info, source_zip.read(info))
+            wine_parts = [slimmed]
+            total = slimmed.stat().st_size
+
             new_parts = []
             out_index = 0
             out_file = None
@@ -157,7 +183,7 @@ def main():
                         used += len(data)
             if out_file is not None:
                 out_file.close()
-            for part in wine_parts:
+            for part in originals + wine_parts:
                 part.unlink()
             (DESTINATION / "wine64.zip.manifest.json").write_text(json.dumps({"name": "wine64.zip", "totalBytes": total, "chunkBytes": chunk_size, "parts": new_parts}, separators=(",", ":")) + "\n")
 
