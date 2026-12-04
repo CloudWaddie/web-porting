@@ -132,7 +132,7 @@ def main():
                 part.replace(old)
                 originals.append(old)
             wine_parts = originals
-            chunk_size = 16 * 1024 * 1024
+            chunk_size = 4 * 1024 * 1024
             total = 0
             for part in wine_parts:
                 total += part.stat().st_size

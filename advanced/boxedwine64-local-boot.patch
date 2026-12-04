@@ -282,20 +282,25 @@
          return names;
      }
  
-@@ -447,19 +567,68 @@
+@@ -447,19 +567,73 @@
      // Prefer the whole-file URL (local server, Range-capable); fall back to the
      // split parts via the manifest (GitHub Pages). URLs are absolutized because
      // the sync XHR runs on pthread workers whose base URL is not the page's.
 +    function prefetchLazySpec(spec) {
 +        var fields = spec.substring(8).split(";").slice(1);
 +        var urls = [];
++        var firstPartSize = 0;
 +        fields.forEach(function (field) {
 +            var sep = field.lastIndexOf("|");
-+            if (sep > 0) urls.push(field.substring(0, sep));
++            if (sep > 0) {
++                urls.push(field.substring(0, sep));
++                if (!firstPartSize) firstPartSize = Number(field.substring(sep + 1)) || 0;
++            }
 +        });
 +        if (!urls.length) return;
 +        if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-+            var criticalCount = urls[0].indexOf("wine64.zip.part") >= 0 ? 3 : 2;
++            var targetBytes = urls[0].indexOf("wine64.zip.part") >= 0 ? 48 * 1024 * 1024 : 32 * 1024 * 1024;
++            var criticalCount = firstPartSize ? Math.ceil(targetBytes / firstPartSize) : (urls[0].indexOf("wine64.zip.part") >= 0 ? 3 : 2);
 +            navigator.serviceWorker.controller.postMessage({ type: "prefetch-runtime-parts", urls: urls, critical: criticalCount });
 +        } else {
 +            urls.forEach(function (url) { fetch(url, { cache: "force-cache" }).then(function (r) { return r.blob(); }).catch(function () {}); });
@@ -353,7 +358,7 @@
      }
      function lazySpecFor(zipName) {
          var abs = function (u) { return new URL(u, window.location.href).href; };
-@@ -510,7 +679,12 @@
+@@ -510,7 +684,12 @@
          if (!zipDownloads) zipDownloads = {};
          neededZips().forEach(function (name) {
              if (zipDownloads[name]) return; // already in flight / cached
@@ -367,7 +372,7 @@
              // Swallow here only to avoid unhandled-rejection console noise before
              // loadFilesystem chains on; IT surfaces the error to the user.
              zipDownloads[name].catch(function () {});
-@@ -1002,6 +1176,17 @@
+@@ -1002,6 +1181,17 @@
          if (document.fullscreenElement) { document.exitFullscreen(); return; }
          if (el && el.requestFullscreen) el.requestFullscreen().catch(function (e) { console.log("fullscreen: " + e); });
      };
@@ -385,7 +390,7 @@
      window.bw64LockMouse = function () {
          var c = document.getElementById("canvas");
          if (c && c.requestPointerLock) c.requestPointerLock();
-@@ -1110,7 +1295,7 @@
+@@ -1110,7 +1300,7 @@
          Promise.all(names.map(function (name) { return downloads[name]; }))
              .then(function (allBytes) {
                  // createDataFile is synchronous-cheap; do them in order. After a
@@ -394,7 +399,7 @@
                  // DROP the JS-side Uint8Array (M8): startZipDownloads kept it as
                  // an in-page-relaunch cache, but that doubled peak memory — each
                  // ~50-196MB zip was resident BOTH in MEMFS and in zipDownloads.
-@@ -1193,15 +1378,27 @@
+@@ -1193,15 +1383,27 @@
          window.Module = {
              arguments: [],
              canvas: canvas,
@@ -423,7 +428,7 @@
                  // ?ripsample=1 turns on the guest RIP sampler + heartbeat (every ~2s
                  // dump each live thread's instruction-delta + rip + module) — used to
                  // locate where the D3D Present() thread spins/blocks. Off by default.
-@@ -1242,7 +1439,7 @@
+@@ -1242,7 +1444,7 @@
              var s = document.createElement("script");
              s.id = "boxedwine64-module-script";
              s.async = true;
@@ -432,7 +437,7 @@
              document.body.appendChild(s);
          }
          if (window.crossOriginIsolated || typeof window.crossOriginIsolated === "undefined") {
-@@ -1298,6 +1495,9 @@
+@@ -1298,6 +1500,9 @@
      function sessionReady() {
          return callExport("bw64_session_ready", [], []) === 1;
      }
@@ -442,7 +447,7 @@
      function lastSpawnedPid() {
          return callExport("bw64_last_spawned_pid", [], []) || 0;
      }
-@@ -1531,7 +1731,7 @@
+@@ -1531,7 +1736,7 @@
      // it during preRun BEFORE wine boots — restored files are then part of the
      // very first VFS scan (no post-boot cache registration needed) and shadow
      // the zip contents naturally. ?persist=0 disables both halves.
