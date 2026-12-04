@@ -172,10 +172,26 @@ def main():
                     for index, line in enumerate(boot_order_file.read_text(encoding="utf-8").splitlines())
                     if line.strip()
                 }
+            runtime_whitelist_file = Path(__file__).with_name("wine64-runtime-whitelist.txt")
+            runtime_whitelist = set()
+            if runtime_whitelist_file.is_file():
+                runtime_whitelist = {
+                    line.strip()
+                    for line in runtime_whitelist_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                }
             with ZipFile(combined) as source_zip, ZipFile(slimmed, "w", compression=ZIP_DEFLATED, compresslevel=6) as output_zip:
                 infos = sorted(source_zip.infolist(), key=lambda info: boot_order.get(info.filename, len(boot_order)))
                 for info in infos:
                     if unused_wine_dll.match(info.filename):
+                        continue
+                    # Runtime tracing of the actual Geometry Dash boot/loading path
+                    # shows only a small closure of Wine's PE binaries is ever opened.
+                    # Keep those plus the boot/service/input drivers; omit the hundreds
+                    # of unused control-panel, legacy-app, printer, network, and gamepad
+                    # helper binaries that account for most of the remaining download.
+                    if (runtime_whitelist and "/x86_64-windows/" in info.filename and
+                            info.filename not in runtime_whitelist):
                         continue
                     data = source_zip.read(info)
                     # Wine ships its Windows binaries with large .debug_* sections.
