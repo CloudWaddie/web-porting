@@ -2278,10 +2278,10 @@ index f8d6017f..6eb4b039 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..957df1fe
+index 00000000..c98d312a
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3130 @@
+@@ -0,0 +1,3134 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2478,6 +2478,7 @@ index 00000000..957df1fe
 +static std::atomic<U64> g_jitCompiledTraces{0};
 +static std::atomic<U64> g_jitCompiledRecs{0};
 +static std::atomic<U64> g_jitCompileFailures{0};
++static std::atomic<U64> g_jitCompileUs{0};
 +std::atomic<U64> g_jitRunCount{0};
 +std::atomic<U64> g_jitRunInsns{0};
 +static std::atomic<U64> g_jitFusedBranches{0};
@@ -2489,6 +2490,7 @@ index 00000000..957df1fe
 +    if (which == 1) return (double)g_jitCompiledTraces.load(std::memory_order_relaxed);
 +    if (which == 2) return (double)g_jitCompiledRecs.load(std::memory_order_relaxed);
 +    if (which == 3) return (double)g_jitCompileFailures.load(std::memory_order_relaxed);
++    if (which == 10) return (double)g_jitCompileUs.load(std::memory_order_relaxed) / 1000.0;
 +    if (which == 4) return (double)g_jitRunCount.load(std::memory_order_relaxed);
 +    if (which == 5) return (double)g_jitRunInsns.load(std::memory_order_relaxed);
 +    if (which == 6) return (double)g_jitFusedBranches.load(std::memory_order_relaxed);
@@ -5382,6 +5384,7 @@ index 00000000..957df1fe
 +        U32 reuseSlot = (cpu->jitSlotCursor < cpu->jitSlotAllocated)
 +                      ? cpu->jitSlotPool[cpu->jitSlotCursor] : 0;
 +
++        double compileStartMs = emscripten_get_now();
 +        U32 slot = jsCompileWasmTrace(
 +            mod.b.data(), (U32)mod.b.size(), reuseSlot,
 +            (U32)(uintptr_t)&jitRead8Miss,  (U32)(uintptr_t)&jitRead16Miss,
@@ -5391,6 +5394,7 @@ index 00000000..957df1fe
 +            (U32)(uintptr_t)&jitExecRecFallback,
 +            (U32)(uintptr_t)&WasmJit64::jitLookupTrace
 +        );
++        g_jitCompileUs.fetch_add((U64)((emscripten_get_now() - compileStartMs) * 1000.0), std::memory_order_relaxed);
 +        if (slot == 0) {
 +            g_jitCompileFailures.fetch_add(1, std::memory_order_relaxed);
 +            entry.jitState = 2; // mark ineligible so we don't retry
@@ -5743,7 +5747,7 @@ index 6b17e257..0c60571e 100644
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
 diff --git a/source/kernel/syscall64.cpp b/source/kernel/syscall64.cpp
-index 11cae741..892ab7c1 100644
+index 11cae741..b886e0e3 100644
 --- a/source/kernel/syscall64.cpp
 +++ b/source/kernel/syscall64.cpp
 @@ -16,6 +16,18 @@
@@ -5892,7 +5896,35 @@ index 11cae741..892ab7c1 100644
          case X64_SYS_chmod:
          case X64_SYS_fchmod:
              // No-op success: rootfs is effectively read-only for our purpose
-@@ -4396,3 +4489,32 @@ void ksyscall64(CPU64* cpu) {
+@@ -4323,12 +4416,22 @@ void ksyscall64(CPU64* cpu) {
+             }
+             ret = 0;
+             break;
+-        case X64_SYS_nanosleep:
+-        case X64_SYS_clock_nanosleep:
+-            // No-op sleep. Real Wine workloads will need pacing here, but
+-            // for ld.so startup it's fine to return immediately.
+-            ret = 0;
++        case X64_SYS_nanosleep: {
++            // timespec64: i64 sec, i64 nsec. FMOD/Wine worker threads use
++            // nanosleep as their pacing primitive; making it real prevents
++            // them from spinning on the browser's few host cores.
++            U64 sec = cpu->memory->readq(a1);
++            U64 nsec = cpu->memory->readq(a1 + 8);
++            ret = cpu->thread->nanoSleep(sec * 1000000000ULL + nsec);
++            break;
++        }
++        case X64_SYS_clock_nanosleep: {
++            if (a2 != 0) { ret = (U64)-K_ENOSYS; break; } // absolute TIMER_ABSTIME not implemented
++            U64 sec = cpu->memory->readq(a3);
++            U64 nsec = cpu->memory->readq(a3 + 8);
++            ret = cpu->thread->clockNanoSleep((U32)a1, (U32)a2, sec * 1000000000ULL + nsec, (U32)a4);
+             break;
++        }
+         case X64_SYS_rseq:
+             // restartable-sequences registration. glibc 2.35+ calls this on
+             // every thread start. Pretend it's not supported so glibc falls
+@@ -4396,3 +4499,32 @@ void ksyscall64(CPU64* cpu) {
  }
  
  #endif // BOXEDWINE_GUEST_X64
