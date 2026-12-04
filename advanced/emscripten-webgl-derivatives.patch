@@ -11,3 +11,20 @@ diff --git a/src/lib/libwebgl.js b/src/lib/libwebgl.js
 +      if (GL.currentContext.version < 2 && type == 0x8B30 /* GL_FRAGMENT_SHADER */) {
          if (GLEmulation.findToken(source, "dFdx") ||
              GLEmulation.findToken(source, "dFdy") ||
+--- a/system/lib/pthread/thread_mailbox.c
++++ b/system/lib/pthread/thread_mailbox.c
+@@ -106,10 +106,10 @@
+   notification_state previous =
+     atomic_exchange(&thread->mailbox->notification, NOTIFICATION_PENDING);
+   if (previous != NOTIFICATION_PENDING) {
+-    if (thread->waiting_async) {
+-      __builtin_wasm_memory_atomic_notify((int*)thread, -1);
+-    } else {
+-      _emscripten_notify_mailbox_postmessage(thread, pthread_self());
+-    }
++    // postMessage wakeup is measurably lower-latency than waitAsync promise
++    // resolution for this workload's dedicated GL worker.
++    (void)thread->waiting_async;
++    _emscripten_notify_mailbox_postmessage(thread, pthread_self());
+   }
+ }
