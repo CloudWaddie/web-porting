@@ -11,9 +11,10 @@ diff --git a/src/lib/libwebgl.js b/src/lib/libwebgl.js
 +      if (GL.currentContext.version < 2 && type == 0x8B30 /* GL_FRAGMENT_SHADER */) {
          if (GLEmulation.findToken(source, "dFdx") ||
              GLEmulation.findToken(source, "dFdy") ||
+diff --git a/system/lib/pthread/thread_mailbox.c b/system/lib/pthread/thread_mailbox.c
 --- a/system/lib/pthread/thread_mailbox.c
 +++ b/system/lib/pthread/thread_mailbox.c
-@@ -106,10 +106,10 @@
+@@ -106,10 +106,9 @@
    notification_state previous =
      atomic_exchange(&thread->mailbox->notification, NOTIFICATION_PENDING);
    if (previous != NOTIFICATION_PENDING) {
