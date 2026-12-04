@@ -137,11 +137,13 @@ def main():
             for part in wine_parts:
                 total += part.stat().st_size
             # Slim the logical Wine archive before re-splitting it. Geometry
-            # Dash uses OpenGL through cocos2d and never starts Wine's HTML,
-            # XML, MSI, Direct2D, or Direct3D helper stacks. Those DLL families
-            # account for roughly 58 MB of the compressed download and would
-            # otherwise be prefetched by the service worker even though the game
-            # cannot use them.
+            # Dash uses OpenGL through cocos2d, FMOD audio through winmm, and
+            # bundled MSVC/runtime DLLs. It never starts Wine's Direct3D,
+            # DirectSound/XAudio, media, HTML/XML, MSI, Internet, or legacy
+            # Visual C++ helper stacks. Those DLL families account for roughly
+            # 105 MB of the compressed download and would otherwise be
+            # prefetched by the service worker even though the game cannot use
+            # them.
             combined = stage / "wine64-combined.zip"
             with combined.open("wb") as combined_out:
                 for part in wine_parts:
@@ -150,7 +152,12 @@ def main():
             slimmed = stage / "wine64-slim.zip"
             unused_wine_dll = re.compile(
                 r"usr/lib/x86_64-linux-gnu/wine/x86_64-windows/"
-                r"(?:d3dx9_.*|d3dcompiler_.*|wined3d|mshtml|msxml\d*|jscript|quartz|msi|d2d1)\.dll$",
+                r"(?:crtdll|d2d1|d3d[^/]*|ddraw|dmime|dsound|evr|ieframe|jscript|"
+                r"mf(?:|plat|readwrite)|mp3dmod|msdaps|mshtml|msi|"
+                r"msvcp(?:60|70|71|80|90|100|110|120)|"
+                r"msvcr(?:70|71|80|90|100|110|120)|msvcrtd|msxml\d*|quartz|"
+                r"urlmon|vbscript|wbemprox|webservices|wined3d|winegstreamer|"
+                r"wininet|xactengine[^/]*|xaudio2_[^/]*)\.dll$",
                 re.IGNORECASE,
             )
             with ZipFile(combined) as source_zip, ZipFile(slimmed, "w", compression=ZIP_DEFLATED, compresslevel=6) as output_zip:
