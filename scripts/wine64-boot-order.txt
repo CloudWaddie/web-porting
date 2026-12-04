@@ -80,6 +80,12 @@ usr/lib/x86_64-linux-gnu/wine/x86_64-windows/dbghelp.dll
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/winex11.drv
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/mmdevapi.dll
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/oleaut32.dll
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/explorer.exe
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/mfplay.dll
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/pdh.dll
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/actxprxy.dll
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/winebus.sys
+usr/lib/x86_64-linux-gnu/wine/x86_64-windows/shutdown.exe
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/winealsa.drv
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/msctf.dll
 usr/lib/x86_64-linux-gnu/wine/x86_64-windows/windowscodecs.dll
