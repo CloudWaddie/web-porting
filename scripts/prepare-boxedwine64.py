@@ -141,7 +141,7 @@ def main():
             # bundled MSVC/runtime DLLs. It never starts Wine's Direct3D,
             # DirectSound/XAudio, media, HTML/XML, MSI, Internet, or legacy
             # Visual C++ helper stacks. Those DLL families account for roughly
-            # 105 MB of the compressed download and would otherwise be
+            # 117 MB of the compressed download and would otherwise be
             # prefetched by the service worker even though the game cannot use
             # them.
             combined = stage / "wine64-combined.zip"
@@ -157,7 +157,11 @@ def main():
                 r"msvcp(?:60|70|71|80|90|100|110|120)|"
                 r"msvcr(?:70|71|80|90|100|110|120)|msvcrtd|msxml\d*|quartz|"
                 r"urlmon|vbscript|wbemprox|webservices|wined3d|winegstreamer|"
-                r"wininet|xactengine[^/]*|xaudio2_[^/]*)\.dll$",
+                r"wininet|xactengine[^/]*|xaudio2_[^/]*|"
+                r"amstream|avicap32|avifil32|cryptui|dinput|dinput8|dmstyle|"
+                r"dmsynth|dmusic|dplayx|dwrite|dxgi|gdiplus|inetcomm|mscoree|"
+                r"oledb32|qasf|qcap|qedit|riched20|riched32|taskschd|"
+                r"windows\.gaming\.input|wldap32|wmphoto|wow64)\.dll$",
                 re.IGNORECASE,
             )
             with ZipFile(combined) as source_zip, ZipFile(slimmed, "w", compression=ZIP_DEFLATED, compresslevel=6) as output_zip:
