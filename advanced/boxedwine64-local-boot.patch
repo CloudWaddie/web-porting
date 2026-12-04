@@ -80,7 +80,7 @@
          } else {
              // Bare wine64 --version (correctness boot, no prefix needed).
              args.push("-env", "WINEDLLPATH=/usr/lib/x86_64-linux-gnu/wine");
-@@ -350,11 +362,106 @@
+@@ -350,11 +362,107 @@
          });
      }
  
@@ -295,7 +295,8 @@
 +        });
 +        if (!urls.length) return;
 +        if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-+            navigator.serviceWorker.controller.postMessage({ type: "prefetch-runtime-parts", urls: urls });
++            var criticalCount = urls[0].indexOf("wine64.zip.part") >= 0 ? 3 : 2;
++            navigator.serviceWorker.controller.postMessage({ type: "prefetch-runtime-parts", urls: urls, critical: criticalCount });
 +        } else {
 +            urls.forEach(function (url) { fetch(url, { cache: "force-cache" }).then(function (r) { return r.blob(); }).catch(function () {}); });
 +        }
