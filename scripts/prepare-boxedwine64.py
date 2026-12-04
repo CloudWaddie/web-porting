@@ -164,8 +164,17 @@ def main():
                 r"windows\.gaming\.input|wldap32|wmphoto|wow64)\.dll$",
                 re.IGNORECASE,
             )
+            boot_order_file = Path(__file__).with_name("wine64-boot-order.txt")
+            boot_order = {}
+            if boot_order_file.is_file():
+                boot_order = {
+                    line.strip(): index
+                    for index, line in enumerate(boot_order_file.read_text(encoding="utf-8").splitlines())
+                    if line.strip()
+                }
             with ZipFile(combined) as source_zip, ZipFile(slimmed, "w", compression=ZIP_DEFLATED, compresslevel=6) as output_zip:
-                for info in source_zip.infolist():
+                infos = sorted(source_zip.infolist(), key=lambda info: boot_order.get(info.filename, len(boot_order)))
+                for info in infos:
                     if unused_wine_dll.match(info.filename):
                         continue
                     output_zip.writestr(info, source_zip.read(info))
