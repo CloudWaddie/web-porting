@@ -394,7 +394,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..395b1daf 100644
+index f8d6017f..6eb4b039 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -528,7 +528,21 @@ index f8d6017f..395b1daf 100644
      switch (cc & 0xF) {
          case 0x0: return (rflags & X64_OF) != 0;
          case 0x1: return (rflags & X64_OF) == 0;
-@@ -2934,6 +2945,62 @@ dsp_43:
+@@ -2791,7 +2802,12 @@ dsp_38:
+         // 0F 31 — RDTSC. Returns guest "cycles" in EDX:EAX. We just shove the
+         // host microsecond counter in; precision doesn't matter for early boot.
+         if (op2 == 0x31) {
+-            U64 tsc = KSystem::getSystemTimeAsMicroSeconds();
++            // Return a monotonic microsecond counter relative to emulator start.
++            // RDTSC has no fixed wall-clock meaning to guests, and keeping zero
++            // near boot lets small fast users of it stay in 32-bit range.
++            static const U64 tscStart = KSystem::getSystemTimeAsMicroSeconds();
++            U64 nowUs = KSystem::getSystemTimeAsMicroSeconds();
++            U64 tsc = nowUs > tscStart ? nowUs - tscStart : 0;
+             reg[X64_RAX].setU64((U32)(tsc & 0xFFFFFFFF));
+             reg[X64_RDX].setU64((U32)(tsc >> 32));
+             rip += opOff + 2;
+@@ -2934,6 +2950,62 @@ dsp_43:
          S64 step = (rflags & X64_DF) ? -(S64)size : (S64)size;
          U64 count = (p.rep != 0) ? reg[X64_RCX].u64 : 1;
          if (p.asize32) count &= 0xFFFFFFFFULL;
@@ -591,7 +605,7 @@ index f8d6017f..395b1daf 100644
          while (count--) {
              U64 src = reg[X64_RSI].u64;
              U64 dst = reg[X64_RDI].u64;
-@@ -7633,7 +7700,8 @@ void CPU64::run() {
+@@ -7633,7 +7705,8 @@ void CPU64::run() {
          }
  #ifdef BOXEDWINE_BLOCK_EXEC
          {
@@ -601,7 +615,7 @@ index f8d6017f..395b1daf 100644
              if (bn) {
                  instructionCount += bn;
                  if (instructionCount >= nextPoll) {
-@@ -7688,17 +7756,224 @@ void CPU64::run() {
+@@ -7688,17 +7761,224 @@ void CPU64::run() {
  
  #ifdef BOXEDWINE_BLOCK_EXEC
  static std::atomic<U64> g_bsBuilt{0}, g_bsExec{0}, g_bsInsn{0}, g_bsTotal{0}, g_bsNextReport{100000000ULL};
@@ -826,7 +840,7 @@ index f8d6017f..395b1daf 100644
  bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmBytes, BRecipe& out) {
      U8 modrm = fetchByte(modrmAddr);
      U8 mod = (modrm >> 6) & 0x3;
-@@ -7746,6 +8021,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
+@@ -7746,6 +8026,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
          out.disp = (S32)fetchDword(modrmAddr + out.length);
          out.length += 4;
      }
@@ -836,7 +850,7 @@ index f8d6017f..395b1daf 100644
      return true;
  }
  
-@@ -7758,6 +8036,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
+@@ -7758,6 +8041,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
          m.rmIndex = r.rmIndex;
          return m;
      }
@@ -847,7 +861,7 @@ index f8d6017f..395b1daf 100644
      if (r.ripRel) {
          m.isRipRel = true;
          m.effAddr = r.ripTarget;
-@@ -7779,6 +8061,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7779,6 +8066,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (blockArenaCursor + BBLOCK_MAX_RECS > BBLOCK_ARENA_RECS) {
          blockArenaCursor = 0;
          blockEpoch++;                      // invalidates every existing block
@@ -856,7 +870,7 @@ index f8d6017f..395b1daf 100644
      }
      b.recOff = blockArenaCursor;
      BRec* recs = &blockArena[b.recOff];
-@@ -7795,19 +8079,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7795,19 +8084,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
          }
          rip = savedRip;
          U8 op = fetchByte(r + opOff);
@@ -879,7 +893,7 @@ index f8d6017f..395b1daf 100644
          // operand-size/rep). Conditions mirror the interpreter's 0F handlers.
          if (op == 0x0F) {
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -7816,27 +8098,118 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7816,27 +8103,118 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  ((op2 == 0x6F || op2 == 0x7F) && (p.osize16 || p.rep == 0xF3));
              bool sse66 = p.osize16 && !p.rep;
              int kind = -1;
@@ -1002,7 +1016,7 @@ index f8d6017f..395b1daf 100644
              rec.len = (U8)(opOff + 1 + rec.mr.length);
          } else if (op <= 0x3D && ((op & 0x06) != 0x06) && (op & 0x7) <= 3) {
              U8 form = op & 0x7;
-@@ -7891,19 +8264,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7891,19 +8269,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  rec.len = (U8)(opOff + 5);
              }
          } else if (op == 0xF6 || op == 0xF7) {
@@ -1049,7 +1063,7 @@ index f8d6017f..395b1daf 100644
          } else if (op == 0xFF) {
              if (!decodeModRMRecipe(r + opOff + 1, p, 0, rec.mr)) break;
              U8 sub = rec.mr.regField & 0x7;
-@@ -8042,6 +8431,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8042,6 +8436,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
              rec.kind = BK_MOVSXD;
              rec.sub = 4;
              rec.len = (U8)(opOff + 1 + rec.mr.length);
@@ -1084,7 +1098,7 @@ index f8d6017f..395b1daf 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8058,20 +8475,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8058,20 +8480,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (endOp < 512 && b.n < BBLOCK_MAX_RECS) {
          // the instruction at the end wasn't consumed (terminators did b.n++
          // AND advanced r, so only count when the last record isn't a Jcc)
@@ -1169,7 +1183,7 @@ index f8d6017f..395b1daf 100644
      b.epoch = blockEpoch;
      blockArenaCursor += b.n;
      blockStatsBuilt++;
-@@ -8085,79 +8561,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8085,79 +8566,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
@@ -1353,7 +1367,7 @@ index f8d6017f..395b1daf 100644
              S64 sa, sb;
              if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
              else { sa = (S64)a; sb = (S64)bv; }
-@@ -8170,45 +8724,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8170,45 +8729,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (overflow) rflags |= X64_CF | X64_OF;
              if (size == 4) reg[m.regField].setU32((U32)res);
              else reg[m.regField].setU64(res);
@@ -1413,7 +1427,7 @@ index f8d6017f..395b1daf 100644
              break;
          }
          case BK_MOV128_LD: {
-@@ -8216,10 +8768,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8216,10 +8773,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.regField] = xmm[m.rmIndex];
              } else {
@@ -1426,7 +1440,7 @@ index f8d6017f..395b1daf 100644
              break;
          }
          case BK_MOV128_ST: {
-@@ -8227,17 +8778,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8227,17 +8783,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.rmIndex] = xmm[m.regField];
              } else {
@@ -1447,7 +1461,7 @@ index f8d6017f..395b1daf 100644
              U64 dLo = xmm[m.regField].lo, dHi = xmm[m.regField].hi;
              switch (rec.sub) {
                  case 0x54: case 0xDB: xmm[m.regField].lo = dLo & srcLo;  xmm[m.regField].hi = dHi & srcHi;  break;
-@@ -8245,14 +8795,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8245,14 +8800,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
                  case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
                  default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
              }
@@ -1471,7 +1485,7 @@ index f8d6017f..395b1daf 100644
              U32 elemBits = rec.sub;
              U64 mask = (1ULL << elemBits) - 1;
              U64 outLo = 0, outHi = 0;
-@@ -8262,126 +8819,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8262,126 +8824,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              }
              xmm[m.regField].lo = outLo;
              xmm[m.regField].hi = outHi;
@@ -2038,7 +2052,7 @@ index f8d6017f..395b1daf 100644
  // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
  // totals at the run-loop poll cadence; a line is logged every ~100M guest
  // instructions (wine sessions are usually killed, so no atexit report).
-@@ -8389,17 +9346,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8389,17 +9351,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
  // (the "what to implement next" list), logged with the totals.
  
  void CPU64::blockStatsMaybeReport() {
@@ -2060,7 +2074,7 @@ index f8d6017f..395b1daf 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9365,182 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9370,182 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2264,10 +2278,10 @@ index f8d6017f..395b1daf 100644
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..5087dad9
+index 00000000..957df1fe
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3134 @@
+@@ -0,0 +1,3130 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2286,6 +2300,7 @@ index 00000000..5087dad9
 +#include <functional>
 +#include <cstdint>
 +#include <atomic>
++
 +#include <cstdio>
 +
 +// Emscripten JS bridge: compiles Wasm bytecode buffer into a WebAssembly.Instance
@@ -2468,7 +2483,6 @@ index 00000000..5087dad9
 +static std::atomic<U64> g_jitFusedBranches{0};
 +static std::atomic<U64> g_jitChainHit{0};
 +static std::atomic<U64> g_jitChainMiss{0};
-+static std::atomic<U64> g_jitContainerHit{0};
 +
 +extern "C" EMSCRIPTEN_KEEPALIVE double bw64_jit_stat(int which) {
 +    if (which == 0) return (double)g_jitFbTotal.load(std::memory_order_relaxed);
@@ -2480,7 +2494,6 @@ index 00000000..5087dad9
 +    if (which == 6) return (double)g_jitFusedBranches.load(std::memory_order_relaxed);
 +    if (which == 7) return (double)g_jitChainHit.load(std::memory_order_relaxed);
 +    if (which == 8) return (double)g_jitChainMiss.load(std::memory_order_relaxed);
-+    if (which == 9) return (double)g_jitContainerHit.load(std::memory_order_relaxed);
 +    if (which >= 100 && which < 164) return (double)g_jitFbByKind[which - 100].load(std::memory_order_relaxed);
 +    if (which >= 1000 && which < 2024) return (double)g_jitFbByKindSub[which - 1000].load(std::memory_order_relaxed);
 +    return 0.0;
@@ -2523,10 +2536,7 @@ index 00000000..5087dad9
 +                    // hot diagnostic disabled: g_jitChainHit.fetch_add(1, std::memory_order_relaxed);
 +                    return (U32)(uintptr_t)bw.jitFn;
 +                }
-+                // A trace exit target that is already decoded is by definition on a
-+                // hot path. Don't wait for 32 independent entry executions before
-+                // compiling it; one more interpreter execution will now compile it.
-+              }
++            }
 +        }
 +        // hot diagnostic disabled: g_jitChainMiss.fetch_add(1, std::memory_order_relaxed);
 +        return 0;
@@ -5733,10 +5743,29 @@ index 6b17e257..0c60571e 100644
          } else {
              BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
 diff --git a/source/kernel/syscall64.cpp b/source/kernel/syscall64.cpp
-index 11cae741..ead117cf 100644
+index 11cae741..892ab7c1 100644
 --- a/source/kernel/syscall64.cpp
 +++ b/source/kernel/syscall64.cpp
-@@ -1039,6 +1039,9 @@ static U64 sys_openat64(CPU64* cpu, U64 dirfd, U64 pathAddr, U64 flags, U64 /*mo
+@@ -16,6 +16,18 @@
+ #include "kmemory64.h"
+ #include "ksocket.h"
+ #include <thread>   // std::this_thread::yield() for sched_yield
++
++static std::atomic<U64> g_sys64CountTotal{0};
++static std::atomic<U64> g_sys64CountSelect{0};
++static std::atomic<U64> g_sys64CountNanosleep{0};
++static std::atomic<U64> g_sys64CountFutex{0};
++static std::atomic<U64> g_sys64CountClockGettime{0};
++static std::atomic<U64> g_sys64CountPoll{0};
++static std::atomic<U64> g_sys64CountEpollWait{0};
++static std::atomic<U64> g_sys64NrCount[512];
++// pid(<256) x hot-category matrix. Categories are in the same order as
++// bw64_sys64_pidstat docs below.
++static std::atomic<U64> g_sys64PidCatCount[256][12];
+ #include <mutex>    // std::recursive_mutex for BW64_SERIAL_TEARDOWN
+ #include "kunixsocket.h"
+ #include "kpoll.h"
+@@ -1039,6 +1051,9 @@ static U64 sys_openat64(CPU64* cpu, U64 dirfd, U64 pathAddr, U64 flags, U64 /*mo
                                      strstr(path, "x86_64-windows") || strstr(path, "x86_64-unix"))) {
          klog_fmt("DLLTRACE pid=%d OPEN  '%s' -> fd %d", (int)process->id, path, (int)result->handle);
      }
@@ -5746,7 +5775,7 @@ index 11cae741..ead117cf 100644
      // BW64_DIRTRACE: log every O_DIRECTORY open (flags&0x10000) so we can see
      // exactly which directories the failing loader enumerates while hunting for
      // kernel32.dll, and whether the open itself succeeds.
-@@ -1683,6 +1686,16 @@ static U64 sys_execve64(CPU64* cpu, U64 pathAddr, U64 argvAddr, U64 envpAddr) {
+@@ -1683,6 +1698,16 @@ static U64 sys_execve64(CPU64* cpu, U64 pathAddr, U64 argvAddr, U64 envpAddr) {
      // ~1-in-2 cold boots died this way. Make every bare wineserver spawn
      // persistent, so whichever instance wins the lock keeps the session alive.
      // Flagged spawns (-p pin, -k, -w) are left untouched (argc > 1).
@@ -5763,8 +5792,141 @@ index 11cae741..ead117cf 100644
      if (args.size() == 1 &&
          (path.endsWith("/wineserver64") || path.endsWith("/wineserver"))) {
          args.push_back(B("-p"));
+@@ -2937,6 +2962,39 @@ void ksyscall64(CPU64* cpu) {
+         }
+     }
+ 
++    #if 0 // syscall diagnostics disabled: hot-path atomics cost measurable FPS
++    g_sys64CountTotal.fetch_add(1, std::memory_order_relaxed);
++    if (nr < 512) g_sys64NrCount[nr].fetch_add(1, std::memory_order_relaxed);
++    if (cpu->thread && cpu->thread->process) {
++        int cat = -1;
++        switch (nr) {
++            case X64_SYS_read: cat = 0; break;
++            case X64_SYS_write: cat = 1; break;
++            case X64_SYS_rt_sigprocmask: cat = 2; break;
++            case X64_SYS_gettimeofday: cat = 3; break;
++            case X64_SYS_epoll_wait: cat = 4; break;
++            case X64_SYS_ioctl: cat = 5; break;
++            case X64_SYS_recvmsg: cat = 6; break;
++            case X64_SYS_sched_yield: cat = 7; break;
++            case X64_SYS_pselect6: cat = 8; break;
++            case X64_SYS_futex: cat = 9; break;
++            case X64_SYS_writev: cat = 10; break;
++            case X64_SYS_poll: cat = 11; break;
++        }
++        if (cat >= 0) {
++            U32 hp = (U32)cpu->thread->process->id;
++            if (hp < 256) g_sys64PidCatCount[hp][cat].fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++    switch (nr) {
++        case X64_SYS_select: g_sys64CountSelect.fetch_add(1, std::memory_order_relaxed); break;
++        case X64_SYS_nanosleep: case X64_SYS_clock_nanosleep: g_sys64CountNanosleep.fetch_add(1, std::memory_order_relaxed); break;
++        case X64_SYS_futex: g_sys64CountFutex.fetch_add(1, std::memory_order_relaxed); break;
++        case X64_SYS_clock_gettime: g_sys64CountClockGettime.fetch_add(1, std::memory_order_relaxed); break;
++        case X64_SYS_poll: case X64_SYS_ppoll: g_sys64CountPoll.fetch_add(1, std::memory_order_relaxed); break;
++        case X64_SYS_epoll_wait: g_sys64CountEpollWait.fetch_add(1, std::memory_order_relaxed); break;
++    }
++    #endif
+     switch (nr) {
+         case PAD64_SYSCALL_NR:
+             ret = pad64Query(cpu, a1, a2);
+@@ -4044,7 +4102,12 @@ void ksyscall64(CPU64* cpu) {
+ #ifndef BOXEDWINE_MULTI_THREADED
+             cpu->yield = true;
+ #endif
+-            std::this_thread::yield();
++            // Treat yield as a tiny real sleep in the browser build. Wine uses
++            // sched_yield inside retry loops; a bare host yield still lets those
++            // workers burn the machine's few cores and starve rendering. Keep this
++    // short: Geometry Dash itself yields hundreds of times/sec, and a full 1ms
++    // sleep can directly steal frame-production time when hit by the renderer.
++            std::this_thread::sleep_for(std::chrono::microseconds(250));
+             ret = 0;
+             break;
+         case X64_SYS_sched_getaffinity:
+@@ -4265,11 +4328,41 @@ void ksyscall64(CPU64* cpu) {
+             if (a2 == 0) { ret = (U64)-K_EFAULT; break; }
+             ret = sys_readv64(cpu, a1, a2, a3);
+             break;
+-        case X64_SYS_select:
+-            // select(nfds, readfds, writefds, exceptfds, timeout). Without
+-            // real fd polling we cannot honor it; ENOSYS surfaces cleanly.
+-            ret = (U64)-K_ENOSYS;
++        case X64_SYS_select: {
++            // Marshal select through the existing width-agnostic kselect. fd_set
++            // bits have the same layout on 32/64-bit; only timeval differs.
++            if (!cpu->thread || !cpu->thread->process || !cpu->thread->memory) {
++                ret = (U64)-K_ENOSYS; break;
++            }
++            U32 nfds = (U32)a1;
++            if (nfds > 1024) nfds = 1024;
++            U32 setBytes = (nfds + 7) / 8;
++            U32 scr = msgScratch(cpu->thread) + 512;
++            U32 r32 = a2 ? scr : 0;
++            U32 w32 = a3 ? scr + 128 : 0;
++            U32 e32 = a4 ? scr + 256 : 0;
++            U32 tv32 = scr + 384;
++            U8 tmp[128];
++            if (r32) { cpu->memory->memcpyFromGuest(tmp, a2, setBytes); cpu->thread->memory->memcpy(r32, tmp, setBytes); }
++            if (w32) { cpu->memory->memcpyFromGuest(tmp, a3, setBytes); cpu->thread->memory->memcpy(w32, tmp, setBytes); }
++            if (e32) { cpu->memory->memcpyFromGuest(tmp, a4, setBytes); cpu->thread->memory->memcpy(e32, tmp, setBytes); }
++            U32 timeout32 = 0; // NULL means infinite in kselect
++            if (a5) {
++                U64 sec = cpu->memory->readq(a5);
++                U64 usec = cpu->memory->readq(a5 + 8);
++                cpu->thread->memory->writed(tv32, (U32)sec);
++                cpu->thread->memory->writed(tv32 + 4, (U32)usec);
++                timeout32 = tv32;
++            }
++            U32 rc = kselect(cpu->thread, nfds, r32, w32, e32, timeout32, true);
++            if ((S32)rc > 0) {
++                if (r32) { cpu->thread->memory->memcpy(tmp, r32, setBytes); cpu->memory->memcpyToGuest(a2, tmp, setBytes); }
++                if (w32) { cpu->thread->memory->memcpy(tmp, w32, setBytes); cpu->memory->memcpyToGuest(a3, tmp, setBytes); }
++                if (e32) { cpu->thread->memory->memcpy(tmp, e32, setBytes); cpu->memory->memcpyToGuest(a4, tmp, setBytes); }
++            }
++            ret = (U64)(S64)(S32)rc;
+             break;
++        }
+         case X64_SYS_chmod:
+         case X64_SYS_fchmod:
+             // No-op success: rootfs is effectively read-only for our purpose
+@@ -4396,3 +4489,32 @@ void ksyscall64(CPU64* cpu) {
+ }
+ 
+ #endif // BOXEDWINE_GUEST_X64
++
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_sys64_stat(int which) {
++    switch (which) {
++        case 0: return (double)g_sys64CountTotal.exchange(0, std::memory_order_relaxed);
++        case 1: return (double)g_sys64CountSelect.exchange(0, std::memory_order_relaxed);
++        case 2: return (double)g_sys64CountNanosleep.exchange(0, std::memory_order_relaxed);
++        case 3: return (double)g_sys64CountFutex.exchange(0, std::memory_order_relaxed);
++        case 4: return (double)g_sys64CountClockGettime.exchange(0, std::memory_order_relaxed);
++        case 5: return (double)g_sys64CountPoll.exchange(0, std::memory_order_relaxed);
++        case 6: return (double)g_sys64CountEpollWait.exchange(0, std::memory_order_relaxed);
++        default: return 0.0;
++    }
++}
++#endif
++
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_sys64_nrstat(int nr) {
++    if (nr < 0 || nr >= 512) return 0.0;
++    return (double)g_sys64NrCount[nr].exchange(0, std::memory_order_relaxed);
++}
++#endif
++
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_sys64_pidstat(int pid, int cat) {
++    if (pid < 0 || pid >= 256 || cat < 0 || cat >= 12) return 0.0;
++    return (double)g_sys64PidCatCount[pid][cat].exchange(0, std::memory_order_relaxed);
++}
++#endif
 diff --git a/source/opengl/gl64bridge.cpp b/source/opengl/gl64bridge.cpp
-index d57d4fd3..7f863482 100644
+index d57d4fd3..4c9b9835 100644
 --- a/source/opengl/gl64bridge.cpp
 +++ b/source/opengl/gl64bridge.cpp
 @@ -35,6 +35,7 @@
@@ -5775,7 +5937,15 @@ index d57d4fd3..7f863482 100644
  #ifdef __EMSCRIPTEN__
  // WASM backend: the host GL context is WebGL2 (GLES3) with NO fixed-function
  // pipeline of its own — Emscripten's -sLEGACY_GL_EMULATION glemu layer
-@@ -138,14 +139,25 @@ GLuint        g_emDepthRb  = 0;
+@@ -96,6 +97,7 @@ struct GLGuestMem32 : GLGuestMem {
+ #include <cstdio>
+ #include <string>
+ #include <mutex>
++#include <chrono>
+ 
+ #ifdef __EMSCRIPTEN__
+ // Emscripten's -sLEGACY_GL_EMULATION supplies most fixed-function entry points,
+@@ -138,14 +140,25 @@ GLuint        g_emDepthRb  = 0;
  // The guest's framebuffer bindings (M29). Guest FBO ids are host ids passed
  // through; the guest's DEFAULT framebuffer (0) is our offscreen g_emFbo.
  GLuint        g_guestDrawFbo = 0, g_guestReadFbo = 0;
@@ -5807,7 +5977,7 @@ index d57d4fd3..7f863482 100644
  }
  void*         g_glContext = nullptr;      // sentinel only; real ctx is g_emCtx
  #else
-@@ -155,23 +167,127 @@ SDL_GLContext g_glContext    = nullptr;
+@@ -155,23 +168,127 @@ SDL_GLContext g_glContext    = nullptr;
  bool          g_glInitFailed = false;
  
  #ifdef __EMSCRIPTEN__
@@ -5844,8 +6014,8 @@ index d57d4fd3..7f863482 100644
 -        fn();
 +        ensureEmCtxCurrent();
 +        for (auto& op : batch) op();
-     });
- }
++    });
++}
 +
 +static std::atomic<unsigned> g_diagSyncHops{0};
 +static std::atomic<unsigned> g_diagDraws{0};
@@ -5878,10 +6048,10 @@ index d57d4fd3..7f863482 100644
 +    // frame N+1 while the GL thread draws & blits frame N.
 +    {
 +        std::unique_lock<std::mutex> lk(g_swapMutex);
-+        if (g_swapsInFlight >= 2) {
++        if (g_swapsInFlight >= 1) {
 +            double t0 = emscripten_get_now();
 +            // hot diagnostic disabled: sync hop atomic
-+            g_swapCv.wait(lk, []{ return g_swapsInFlight < 2; });
++            g_swapCv.wait(lk, []{ return g_swapsInFlight < 1; });
 +            g_diagSyncMs += (emscripten_get_now() - t0);
 +        }
 +        g_swapsInFlight++;
@@ -5901,8 +6071,8 @@ index d57d4fd3..7f863482 100644
 +            g_swapsInFlight--;
 +        }
 +        g_swapCv.notify_one();
-+    });
-+}
+     });
+ }
 +
 +template <typename Fn>
 +inline void glOnMain(Fn&& fn) {
@@ -5946,7 +6116,7 @@ index d57d4fd3..7f863482 100644
  // Record an immediate-mode call (color/normal/vertex) into g_immOps when inside
  // a glBegin..glEnd block so it can be replayed in one hop at glEnd; otherwise
  // (a stray color/normal outside glBegin/glEnd) fall back to a direct hop. fn is
-@@ -186,7 +302,10 @@ inline void glOnMain(Fn&& fn) {
+@@ -186,7 +303,10 @@ inline void glOnMain(Fn&& fn) {
  // handled in ensureContext); run inline.
  template <typename Fn>
  inline void glOnMain(Fn&& fn) { fn(); }
@@ -5957,7 +6127,7 @@ index d57d4fd3..7f863482 100644
  #define RECORD_IMM(fn, a0, a1, a2, a3, stmt) do { stmt; } while (0)
  #endif
  
-@@ -342,10 +461,11 @@ bool ensureContext() {
+@@ -342,10 +462,11 @@ bool ensureContext() {
          emscripten_webgl_init_context_attributes(&attr);
          attr.majorVersion = 2;
          attr.minorVersion = 0;
@@ -5970,7 +6140,7 @@ index d57d4fd3..7f863482 100644
          attr.enableExtensionsByDefault = true;
          // This code runs on the platform "main" thread (the PROXY_TO_PTHREAD main
          // pthread). The build transfers #gl64canvas to THIS pthread at startup as an
-@@ -356,7 +476,11 @@ bool ensureContext() {
+@@ -356,7 +477,11 @@ bool ensureContext() {
          // glBegin/glEnd works on this thread. renderViaOffscreenBackBuffer lets a
          // single frame be composited across event callbacks and presented via an
          // explicit swap (we glReadPixels our FBO and hand off to the X11 sink).
@@ -5983,7 +6153,7 @@ index d57d4fd3..7f863482 100644
          // A canvas can hold only ONE context. The page's "#canvas" is already
          // owned by SDL's emscripten renderer (SDL_CreateRenderer makes a WebGL
          // context on it), so emscripten_webgl_create_context("#canvas") FAILS.
-@@ -574,20 +698,54 @@ bool ensureContext() {
+@@ -574,20 +699,56 @@ bool ensureContext() {
  #endif // __EMSCRIPTEN__
  }
  
@@ -5993,6 +6163,8 @@ index d57d4fd3..7f863482 100644
 -    if (w == g_drawW && h == g_drawH && g_glContext) return;
 -    g_drawW = w; g_drawH = h;
 +static std::atomic<unsigned> g_presentedFrames{0};
++static double g_presentTimes[256] = {};
++static std::atomic<U64> g_presentSeq{0};
 +#ifdef __EMSCRIPTEN__
 +// Frames presented to #gl64canvas so far; polled by the page for its FPS badge.
 +extern "C" EMSCRIPTEN_KEEPALIVE unsigned bw64_presented_frames() {
@@ -6045,7 +6217,7 @@ index d57d4fd3..7f863482 100644
      }
  #endif
  }
-@@ -602,6 +760,141 @@ void readbackAndPresent() {
+@@ -602,6 +763,145 @@ void readbackAndPresent() {
      }
      int w = g_drawW, h = g_drawH;
      if (w <= 0 || h <= 0) return;
@@ -6117,6 +6289,10 @@ index d57d4fd3..7f863482 100644
 +        emscripten_webgl_commit_frame();
 +        g_presentedFrames.fetch_add(1, std::memory_order_relaxed);
 +        {
++            U64 ps = g_presentSeq.fetch_add(1, std::memory_order_relaxed);
++            g_presentTimes[ps & 255] = emscripten_get_now();
++        }
++        {
 +            const double end = emscripten_get_now();
 +            frames++;
 +            readback += end - start;
@@ -6187,7 +6363,7 @@ index d57d4fd3..7f863482 100644
      size_t pixels = (size_t)w * h;
      g_rgba.resize(pixels * 4);
      g_bgrx.resize(pixels * 4);
-@@ -615,18 +908,30 @@ void readbackAndPresent() {
+@@ -615,18 +915,30 @@ void readbackAndPresent() {
      // glReadPixels is bottom-up RGBA; the sink wants top-down BGRX (X11 ZPixmap
      // on a 0x00RRGGBB TrueColor visual == byte order B,G,R,X little-endian).
      for (int y = 0; y < h; y++) {
@@ -6224,7 +6400,7 @@ index d57d4fd3..7f863482 100644
  }
  
  // --- argument decoders ------------------------------------------------------
-@@ -826,10 +1131,10 @@ void genObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
+@@ -826,10 +1138,10 @@ void genObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
  void deleteObjects(GLBridgeCtx* cpu, const GL64Args& args, GenKind kind) {
      GLsizei n = (GLsizei)args.a[0];
      if (n <= 0 || n > 65536) return;
@@ -6239,7 +6415,7 @@ index d57d4fd3..7f863482 100644
          switch (kind) {
              case GenKind::Buffer:      glDeleteBuffers(n, p); break;
              case GenKind::Texture:     glDeleteTextures(n, p); break;
-@@ -898,11 +1203,20 @@ size_t texImageBytes(GLsizei w, GLsizei h, GLenum format, GLenum type) {
+@@ -898,11 +1210,20 @@ size_t texImageBytes(GLsizei w, GLsizei h, GLenum format, GLenum type) {
  // copy the referenced vertex range (and client-side indices) out of guest
  // memory into scratch buffers. Attrib + element-buffer state is per VAO, like
  // GL; the array-buffer binding is global. All of it is guarded by g_glMutex.
@@ -6261,7 +6437,7 @@ index d57d4fd3..7f863482 100644
  
  static ClientVao& curClientVao() { return g_clientVaos[g_curVao]; }
  
-@@ -927,6 +1241,15 @@ static bool hasClientAttribs() {
+@@ -927,6 +1248,15 @@ static bool hasClientAttribs() {
  static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
      if (!vertexEnd) return;
      ClientVao& v = curClientVao();
@@ -6277,7 +6453,7 @@ index d57d4fd3..7f863482 100644
      for (GLuint i = 0; i < 16; i++) {
          const ClientAttrib& c = v.a[i];
          if (!c.enabled || !c.ptr) continue;
-@@ -935,17 +1258,71 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -935,17 +1265,71 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
          U32 stride = c.stride ? (U32)c.stride : elem;
          U64 bytes = (vertexEnd - 1) * stride + elem;
          if (bytes > (64u << 20)) continue;        // corrupt range guard
@@ -6357,7 +6533,7 @@ index d57d4fd3..7f863482 100644
      }
  }
  
-@@ -953,19 +1330,24 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
+@@ -953,19 +1337,24 @@ static void uploadClientAttribs(GLBridgeCtx* cpu, U64 vertexEnd) {
  // scratch IBO and return the highest index so the attribs can be sized.
  static U32 uploadClientIndices(GLBridgeCtx* cpu, U64 ptr, GLsizei count, GLenum type) {
      U32 isz = type == GL_UNSIGNED_BYTE ? 1 : type == GL_UNSIGNED_SHORT ? 2 : 4;
@@ -6389,7 +6565,7 @@ index d57d4fd3..7f863482 100644
      return maxIdx;
  }
  
-@@ -1175,14 +1557,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1175,14 +1564,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
      // guarded by g_glMutex (held above).
      g_lastFnIdx = (g_lastFnIdx + 1) & 7;
      g_lastFnIds[g_lastFnIdx] = fnId;
@@ -6412,7 +6588,7 @@ index d57d4fd3..7f863482 100644
      GL64Args args = {};
      if (argsAddr) {
          cpu->memory->memcpyFromGuest(&args, argsAddr, sizeof(args));
-@@ -1297,13 +1684,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1297,13 +1691,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          }
          case GL64_fn_glXSwapBuffers:
              if (g_glContext) {
@@ -6429,7 +6605,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glXDestroyContext:
-@@ -1313,7 +1700,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1313,7 +1707,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glXGetCurrentDrawable:
              return g_currentDrawable;
          case GL64_fn_glXWaitGL:
@@ -6441,7 +6617,7 @@ index d57d4fd3..7f863482 100644
              return 0;
          case GL64_fn_glXWaitX:
          case GL64_fn_glXSwapIntervalEXT:
-@@ -1329,59 +1719,87 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1329,59 +1726,87 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          // Each gl* call is wrapped in GL_MT so it executes on the GL-owning
          // thread (the platform main thread on WASM; inline natively).
          case GL64_fn_glClearColor:
@@ -6555,7 +6731,7 @@ index d57d4fd3..7f863482 100644
              return 0;
          case GL64_fn_glFlush:
              if (g_glContext) {
-@@ -1390,14 +1808,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1390,14 +1815,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      glOnMain([&]{ glFlush(); readbackAndPresent(); });
                  else
  #endif
@@ -6573,7 +6749,7 @@ index d57d4fd3..7f863482 100644
              U64 err = 0;
              GL_MT(err = glGetError());
              // Log the first handful of NONZERO GL errors with the recent fnId
-@@ -1434,6 +1852,25 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1434,6 +1859,25 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  // skip the GL call; for everything else, query then SWALLOW any
                  // error so it can't pollute wined3d's own glGetError checks.
                  bool handled = true;
@@ -6599,7 +6775,7 @@ index d57d4fd3..7f863482 100644
                  switch (pname) {
                      case 0x0D31 /*GL_MAX_LIGHTS*/:               v[0] = 8; break;
                      case 0x0D32 /*GL_MAX_CLIP_PLANES*/:          v[0] = 6; break;
-@@ -1557,7 +1994,8 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1557,7 +2001,8 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  #ifdef __EMSCRIPTEN__
                  // Single cross-thread hop: replay the whole primitive block.
                  GLenum mode = g_immMode;
@@ -6609,7 +6785,7 @@ index d57d4fd3..7f863482 100644
                      // Keep drawing targeted at our depth-equipped offscreen FBO.
                      // glemu's LEGACY_GL_EMULATION shader flush (and Emscripten's
                      // offscreen-backbuffer machinery) can rebind the framebuffer
-@@ -1604,12 +2042,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1604,12 +2049,14 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                          });
                      }
                      glBegin(mode);
@@ -6626,7 +6802,7 @@ index d57d4fd3..7f863482 100644
                          static bool reported = false;
                          if (!reported) {
                              reported = true;
-@@ -1869,7 +2309,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1869,7 +2316,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              return 0;
          }
          case GL64_fn_glUseProgram:
@@ -6641,7 +6817,7 @@ index d57d4fd3..7f863482 100644
              return 0;
          case GL64_fn_glDeleteProgram:
              // DEFER (no-op), same reasoning as glDeleteShader: the delete can reach
-@@ -1898,19 +2344,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1898,19 +2351,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- uniforms ---
          case GL64_fn_glUniform1i:
@@ -6666,7 +6842,7 @@ index d57d4fd3..7f863482 100644
              return 0;
          case GL64_fn_glUniform1fv: case GL64_fn_glUniform2fv:
          case GL64_fn_glUniform3fv: case GL64_fn_glUniform4fv: {
-@@ -1919,15 +2365,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1919,15 +2372,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                              fnId==GL64_fn_glUniform3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -6695,7 +6871,7 @@ index d57d4fd3..7f863482 100644
                  }
              }
              return 0;
-@@ -1936,10 +2386,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1936,10 +2393,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[2]) {
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 4096) {
@@ -6710,7 +6886,7 @@ index d57d4fd3..7f863482 100644
                  }
              }
              return 0;
-@@ -1951,14 +2401,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1951,14 +2408,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  int dim = fnId==GL64_fn_glUniformMatrix2fv?2 : fnId==GL64_fn_glUniformMatrix3fv?3 : 4;
                  GLsizei n = (GLsizei)ai(args,1);
                  if (n > 0 && n <= 1024) {
@@ -6747,7 +6923,7 @@ index d57d4fd3..7f863482 100644
                  }
              }
              return 0;
-@@ -1972,23 +2437,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1972,23 +2444,29 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glBindBuffer:
              if (g_glContext) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint buf = (GLuint)ai(args,1);
@@ -6786,7 +6962,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          }
-@@ -1996,10 +2467,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -1996,10 +2474,12 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[3]) {
                  GLsizeiptr size = (GLsizeiptr)args.a[2];
                  if (size > 0) {
@@ -6803,7 +6979,7 @@ index d57d4fd3..7f863482 100644
                  }
              }
              return 0;
-@@ -2014,15 +2487,23 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2014,15 +2494,23 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glEnableVertexAttribArray:
              if (g_glContext) {
                  GLuint idx = (GLuint)ai(args,0);
@@ -6831,7 +7007,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glVertexAttribPointer: {
-@@ -2035,12 +2516,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2035,12 +2523,19 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  U64 ptr = args.a[5];
                  if (idx < 16) {
                      ClientAttrib& c = curClientVao().a[idx];
@@ -6852,7 +7028,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          }
-@@ -2048,13 +2536,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2048,13 +2543,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext && args.a[1]) genObjects(cpu, args, GenKind::VertexArray);
              return 0;
          case GL64_fn_glBindVertexArray:
@@ -6868,7 +7044,7 @@ index d57d4fd3..7f863482 100644
              return 0;
  
          // --- draws --- (bind our depth-equipped offscreen FBO first, like glEnd)
-@@ -2062,7 +2550,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2062,7 +2557,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
              if (g_glContext) {
                  GLenum mode=(GLenum)ai(args,0); GLint first=(GLint)ai(args,1); GLsizei count=(GLsizei)ai(args,2);
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)first + (U64)count);
@@ -6877,7 +7053,7 @@ index d57d4fd3..7f863482 100644
                                glDrawArrays(mode, first, count); });
                  g_glDrew = true;
              }
-@@ -2080,9 +2568,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2080,9 +2575,10 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      indices = nullptr;
                      if (hasClientAttribs()) uploadClientAttribs(cpu, (U64)maxIdx + 1);
                  }
@@ -6889,7 +7065,7 @@ index d57d4fd3..7f863482 100644
                  g_glDrew = true;
              }
              return 0;
-@@ -2094,7 +2583,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2094,7 +2590,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  bool clientIdx = !curClientVao().elemBuf && args.a[5] && count > 0;
                  if (clientIdx) { uploadClientIndices(cpu, args.a[5], count, type); indices = nullptr; }
                  if (count > 0 && hasClientAttribs()) uploadClientAttribs(cpu, (U64)end + 1);
@@ -6898,7 +7074,7 @@ index d57d4fd3..7f863482 100644
                                glDrawRangeElements(mode, start, end, count, type, indices);
                                if (clientIdx) glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0); });
                  g_glDrew = true;
-@@ -2124,7 +2613,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2124,7 +2620,7 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum tgt = (GLenum)ai(args,0); GLuint fb = (GLuint)ai(args,1);
                  if (tgt != GL_READ_FRAMEBUFFER) g_guestDrawFbo = fb;
                  if (tgt != GL_DRAW_FRAMEBUFFER) g_guestReadFbo = fb;
@@ -6907,7 +7083,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glCheckFramebufferStatus: {
-@@ -2282,57 +2771,85 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2282,57 +2778,85 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
  
          // --- modern state ---
          case GL64_fn_glBlendFunc:
@@ -7010,7 +7186,7 @@ index d57d4fd3..7f863482 100644
              return 0;
          case GL64_fn_glPixelStorei:
              if (g_glContext) {
-@@ -2349,19 +2866,22 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2349,19 +2873,22 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      case GL_PACK_SKIP_PIXELS: g_pack.skipPixels = v; return 0;
                      case GL_PACK_ALIGNMENT: g_pack.alignment = v; return 0;
                  }
@@ -7037,7 +7213,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glGenTextures:
-@@ -2370,9 +2890,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2370,9 +2897,11 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glBindTexture:
              if (g_glContext) {
                  GLenum tgt = hostTexTarget((GLenum)ai(args,0)); GLuint tex = (GLuint)ai(args,1);
@@ -7052,7 +7228,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glDeleteTextures:
-@@ -2386,13 +2908,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2386,13 +2915,13 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
          case GL64_fn_glTexParameteri:
              if (g_glContext) {
                  GLenum pn = (GLenum)ai(args,1);
@@ -7068,7 +7244,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          case GL64_fn_glTexImage2D: {
-@@ -2402,26 +2924,33 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2402,26 +2931,33 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                  GLenum fmt=(GLenum)ai(args,6); GLenum type=(GLenum)ai(args,7);
                  bool conv = uploadNeedsConvert(ifmt, fmt, type);
                  bool forceAlpha = conv && ifmtHasNoAlpha(ifmt);
@@ -7109,7 +7285,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          }
-@@ -2434,32 +2963,44 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
+@@ -2434,32 +2970,44 @@ static U64 glBridgeImpl(GLBridgeCtx* cpu, U64 fnId, U64 argsAddr) {
                      auto it = g_texConv.find(boundTexture(tgt));
                      if (it != g_texConv.end()) tc = it->second;
                      bool conv = tc.converted || uploadNeedsConvert(GL_RGBA8, fmt, type);
@@ -7165,7 +7341,7 @@ index d57d4fd3..7f863482 100644
              }
              return 0;
          }
-@@ -2609,4 +3150,9 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
+@@ -2609,4 +3157,17 @@ U64 gl32Bridge(KMemory* memory, U32 fnId, U32 argsAddr) {
      return glBridgeImpl(&ctx, fnId, argsAddr);
  }
  
@@ -7175,6 +7351,40 @@ index d57d4fd3..7f863482 100644
 +}
 +
  #endif // BOXEDWINE_OPENGL
++
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_present_diag(int which) {
++    if (which >= 0 && which < 256) return g_presentTimes[which];
++    if (which == 256) return (double)g_presentSeq.load(std::memory_order_relaxed);
++    return 0.0;
++}
++#endif
+diff --git a/source/sdl/emscripten/mainloop.cpp b/source/sdl/emscripten/mainloop.cpp
+index b795737b..20dc8b8c 100644
+--- a/source/sdl/emscripten/mainloop.cpp
++++ b/source/sdl/emscripten/mainloop.cpp
+@@ -34,6 +34,7 @@ void runTimers();
+ // Persistent in-browser wine session (wine64session.cpp): drain any app-launch
+ // requests JS queued via bw64_spawn and start them on THIS (main-loop) thread.
+ void bw64SessionDrainSpawns();
++extern "C" void bw64_start_gl_worker();
+ #endif
+ 
+ extern std::atomic<int> platformThreadCount;
+@@ -61,6 +62,13 @@ static BString getSize(int pages)
+ extern int allocatedRamPages;
+ void mainloop() {
+     isMainThread = true;
++#ifdef BOXEDWINE_GUEST_X64
++    static bool glWorkerStartAttempted = false;
++    if (!glWorkerStartAttempted) {
++        glWorkerStartAttempted = true;
++        bw64_start_gl_worker();
++    }
++#endif
+   // The emscripten main loop MUST NOT throw: if mainloop() throws, emscripten
+   // stops scheduling it, the loop dies, and every xwireRunOnMainThread/glOnMain
+   // (and the wineserver<->X11<->present-sink pump) deadlocks forever — observed
 diff --git a/source/sdl/emscripten/wine64session.cpp b/source/sdl/emscripten/wine64session.cpp
 index ebd68231..a5ac6b6d 100644
 --- a/source/sdl/emscripten/wine64session.cpp
@@ -7468,18 +7678,19 @@ index ffce905c..87d7b09a 100644
  
  #endif
 diff --git a/source/x11wire/xwirepresentSDL.cpp b/source/x11wire/xwirepresentSDL.cpp
-index 7fb8b56e..a3c2e292 100644
+index 7fb8b56e..386e177a 100644
 --- a/source/x11wire/xwirepresentSDL.cpp
 +++ b/source/x11wire/xwirepresentSDL.cpp
-@@ -50,6 +50,7 @@
+@@ -50,6 +50,8 @@
  static std::atomic<bool> g_pointerLocked{false};
  #ifdef __EMSCRIPTEN__
  #include <emscripten/emscripten.h>
 +#include <emscripten/proxying.h>
++#include <emscripten/threading.h>
  extern "C" EMSCRIPTEN_KEEPALIVE void bw64_set_pointer_lock(int on) {
      g_pointerLocked.store(on != 0, std::memory_order_relaxed);
  }
-@@ -66,20 +67,32 @@ namespace {
+@@ -66,20 +68,109 @@ namespace {
  // the main loop drains (drainMainThreadWork below, from tickXWirePresent) and
  // blocks the caller until it has run.
  struct MainThreadJob {
@@ -7490,16 +7701,93 @@ index 7fb8b56e..a3c2e292 100644
      std::condition_variable cv;
      bool done = false;
 +    bool fireAndForget = false;
++    double enqMs = 0.0;
  };
  std::mutex g_mtwMutex;
  std::deque<MainThreadJob*> g_mtwQueue;
++std::condition_variable g_mtwCv;
 +#ifdef __EMSCRIPTEN__
++static std::atomic<bool> g_glWorkerStarted{false};
++static pthread_t g_glWorkerThread{};
++void drainMainThreadWork();
++static std::atomic<U64> g_mtwCount{0};
++static std::atomic<double> g_mtwTotalDelay{0.0};
++static std::atomic<double> g_mtwMaxDelay{0.0};
++static std::atomic<U64> g_mtwOver2{0};
++static std::atomic<U64> g_mtwOver5{0};
++static std::atomic<U64> g_mtwOver10{0};
++static std::atomic<U64> g_mtwOver20{0};
++static std::atomic<U64> g_mtwExecCount{0};
++static std::atomic<double> g_mtwExecTotal{0.0};
++static std::atomic<double> g_mtwExecMax{0.0};
++static std::atomic<U64> g_mtwExecOver2{0};
++static std::atomic<U64> g_mtwExecOver5{0};
++static std::atomic<U64> g_mtwExecOver10{0};
++static std::atomic<U64> g_xwireTickCount{0};
++static std::atomic<U64> g_mtwDrainCalls{0};
 +std::atomic<pthread_t> g_platformThread{0};
 +em_proxying_queue* g_mainWorkQueue = em_proxying_queue_create();
 +bool g_drainScheduled = false;
 +#endif
++
++#ifdef __EMSCRIPTEN__
++// Emscripten's per-pthread mailbox is internal but linked into this runtime.
++// It is the event-driven wakeup mechanism the GL worker needs: a browser task
++// runs on the worker, then yields so OffscreenCanvas compositing can occur.
++typedef struct bw64MailboxTask {
++    void (*func)(void*);
++    void (*cancel)(void*);
++    void* arg;
++} bw64MailboxTask;
++extern "C" void emscripten_thread_mailbox_send(pthread_t thread, bw64MailboxTask t);
++static void glWorkerDrainMailboxTask(void*) {
++    drainMainThreadWork();
++}
++
++static void glWorkerPump() {
++    drainMainThreadWork();
++}
++
++static void* glWorkerThreadMain(void*) {
++    // Keep this pthread event-loop-friendly without busy polling. A native
++    // condition-variable loop never returns control to the worker event loop,
++    // so OffscreenCanvas WebGL frames are never composited in current Chromium
++    // (commit() is a no-op and presentation is implicitly tied to task
++    // completion). This 1 Hz loop is only a keepalive/backstop; actual work is
++    // driven immediately through the pthread mailbox when producers enqueue it.
++    emscripten_set_main_loop(glWorkerPump, 1, 1);
++    return nullptr;
++}
++
++// Create the dedicated GL worker from the pthread that currently owns the
++// transferred #gl64canvas (the PROXY_TO_PTHREAD main-loop thread). Emscripten
++// re-transfers the OffscreenCanvas into this worker at pthread_create time.
++extern "C" void bw64_start_gl_worker() {
++    bool expected = false;
++    if (!g_glWorkerStarted.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
++    pthread_attr_t attr;
++    pthread_attr_init(&attr);
++    emscripten_pthread_attr_settransferredcanvases(&attr, "gl64canvas");
++    pthread_t thread;
++    int rc = pthread_create(&thread, &attr, glWorkerThreadMain, nullptr);
++    pthread_attr_destroy(&attr);
++    if (rc == 0) {
++        g_glWorkerThread = thread;
++    }
++    if (rc != 0) {
++        g_glWorkerStarted.store(false, std::memory_order_release);
++        klog_fmt("BW64 GL worker pthread_create failed rc=%d", rc);
++        return;
++    }
++    pthread_detach(thread);
++    klog_fmt("BW64 GL worker started");
++}
++#endif
  
  void drainMainThreadWork() {
++#ifdef __EMSCRIPTEN__
++    g_mtwDrainCalls.fetch_add(1, std::memory_order_relaxed);
++#endif
      for (;;) {
          MainThreadJob* job = nullptr;
          {
@@ -7514,9 +7802,28 @@ index 7fb8b56e..a3c2e292 100644
              job = g_mtwQueue.front();
              g_mtwQueue.pop_front();
          }
-@@ -91,17 +104,22 @@ void drainMainThreadWork() {
+@@ -90,18 +181,54 @@ void drainMainThreadWork() {
+         // Present() hang (glDrawArrays hops fine, the next hop's closure throws, the
          // waiter orphans). Contain the throw and ALWAYS signal done so the guest can
          // make progress (or fail) instead of livelocking the whole VM.
++#ifdef __EMSCRIPTEN__
++        if (job->enqMs) {
++            double delay = emscripten_get_now() - job->enqMs;
++            g_mtwCount.fetch_add(1, std::memory_order_relaxed);
++            double oldTotal = g_mtwTotalDelay.load(std::memory_order_relaxed);
++            while (!g_mtwTotalDelay.compare_exchange_weak(oldTotal, oldTotal + delay, std::memory_order_relaxed)) {}
++            double oldMax = g_mtwMaxDelay.load(std::memory_order_relaxed);
++            while (delay > oldMax && !g_mtwMaxDelay.compare_exchange_weak(oldMax, delay, std::memory_order_relaxed)) {}
++            if (delay > 2.0) g_mtwOver2.fetch_add(1, std::memory_order_relaxed);
++            if (delay > 5.0) g_mtwOver5.fetch_add(1, std::memory_order_relaxed);
++            if (delay > 10.0) g_mtwOver10.fetch_add(1, std::memory_order_relaxed);
++            if (delay > 20.0) g_mtwOver20.fetch_add(1, std::memory_order_relaxed);
++        }
++#endif
++        double execStart = 0.0;
++#ifdef __EMSCRIPTEN__
++        execStart = emscripten_get_now();
++#endif
          try {
 -            (*job->fn)();
 +            if (job->fireAndForget) job->ownedFn();
@@ -7526,9 +7833,21 @@ index 7fb8b56e..a3c2e292 100644
          } catch (...) {
              klog_fmt("BW64 drainMainThreadWork: hopped job threw non-std exception (job signaled anyway)");
          }
--        {
++#ifdef __EMSCRIPTEN__
+         {
 -            std::lock_guard<std::mutex> lk(job->m);
 -            job->done = true;
++            double execMs = emscripten_get_now() - execStart;
++            g_mtwExecCount.fetch_add(1, std::memory_order_relaxed);
++            double oldTotal = g_mtwExecTotal.load(std::memory_order_relaxed);
++            while (!g_mtwExecTotal.compare_exchange_weak(oldTotal, oldTotal + execMs, std::memory_order_relaxed)) {}
++            double oldMax = g_mtwExecMax.load(std::memory_order_relaxed);
++            while (execMs > oldMax && !g_mtwExecMax.compare_exchange_weak(oldMax, execMs, std::memory_order_relaxed)) {}
++            if (execMs > 2.0) g_mtwExecOver2.fetch_add(1, std::memory_order_relaxed);
++            if (execMs > 5.0) g_mtwExecOver5.fetch_add(1, std::memory_order_relaxed);
++            if (execMs > 10.0) g_mtwExecOver10.fetch_add(1, std::memory_order_relaxed);
++        }
++#endif
 +        if (job->fireAndForget) {
 +            delete job;
 +        } else {
@@ -7542,7 +7861,7 @@ index 7fb8b56e..a3c2e292 100644
      }
  }
  
-@@ -355,16 +373,18 @@ public:
+@@ -355,16 +482,18 @@ public:
          }
  
          // Blit the latest frame and present.
@@ -7564,7 +7883,7 @@ index 7fb8b56e..a3c2e292 100644
              // First real guest frame — retire the loading screen.
              KSystem::bootProgressPercent = -1;
  
-@@ -464,10 +484,21 @@ private:
+@@ -464,10 +593,21 @@ private:
  
      void push(const XWireInputEvent& ie) {
          std::lock_guard<std::mutex> lk(mtx);
@@ -7589,10 +7908,13 @@ index 7fb8b56e..a3c2e292 100644
          }
      }
  
-@@ -524,22 +555,71 @@ void xwireRunOnMainThread(const std::function<void()>& fn) {
+@@ -524,22 +664,86 @@ void xwireRunOnMainThread(const std::function<void()>& fn) {
      if (isMainthread()) { fn(); return; }
      MainThreadJob job;
      job.fn = &fn;
++#ifdef __EMSCRIPTEN__
++    job.enqMs = emscripten_get_now();
++#endif
 +    bool shouldNotify = false;
      {
          std::lock_guard<std::mutex> lk(g_mtwMutex);
@@ -7603,16 +7925,18 @@ index 7fb8b56e..a3c2e292 100644
 +            shouldNotify = true;
 +        }
 +#endif
-+    }
+     }
 +#ifdef __EMSCRIPTEN__
 +    if (shouldNotify) {
-+        if (auto target = g_platformThread.load(std::memory_order_acquire)) {
++        if (g_glWorkerStarted.load(std::memory_order_acquire)) {
++            emscripten_thread_mailbox_send(g_glWorkerThread, {glWorkerDrainMailboxTask, nullptr, nullptr});
++        } else if (auto target = g_platformThread.load(std::memory_order_acquire)) {
 +            emscripten_proxy_async(g_mainWorkQueue, target, [](void*) { drainMainThreadWork(); }, nullptr);
 +        } else {
 +            std::lock_guard<std::mutex> lk(g_mtwMutex);
 +            g_drainScheduled = false;
 +        }
-     }
++    }
 +#endif
      std::unique_lock<std::mutex> lk(job.m);
      job.cv.wait(lk, [&]{ return job.done; });
@@ -7623,6 +7947,9 @@ index 7fb8b56e..a3c2e292 100644
 +    auto* job = new MainThreadJob();
 +    job->ownedFn = std::move(fn);
 +    job->fireAndForget = true;
++#ifdef __EMSCRIPTEN__
++    job->enqMs = emscripten_get_now();
++#endif
 +    bool shouldNotify = false;
 +    {
 +        std::lock_guard<std::mutex> lk(g_mtwMutex);
@@ -7636,7 +7963,9 @@ index 7fb8b56e..a3c2e292 100644
 +    }
 +#ifdef __EMSCRIPTEN__
 +    if (shouldNotify) {
-+        if (auto target = g_platformThread.load(std::memory_order_acquire)) {
++        if (g_glWorkerStarted.load(std::memory_order_acquire)) {
++            emscripten_thread_mailbox_send(g_glWorkerThread, {glWorkerDrainMailboxTask, nullptr, nullptr});
++        } else if (auto target = g_platformThread.load(std::memory_order_acquire)) {
 +            emscripten_proxy_async(g_mainWorkQueue, target, [](void*) { drainMainThreadWork(); }, nullptr);
 +        } else {
 +            std::lock_guard<std::mutex> lk(g_mtwMutex);
@@ -7649,18 +7978,65 @@ index 7fb8b56e..a3c2e292 100644
  // Drive present + input from the main loop (main thread). Safe to call when no
  // sink is installed.
  void tickXWirePresent() {
+-    // Run any work the gl64 bridge (or others) deferred to the main thread —
+-    // e.g. SDL_CreateWindow for the hidden GL target. Done unconditionally (even
+-    // with no sink) so a headless-but-GL path still drains.
 +#ifdef __EMSCRIPTEN__
++    g_xwireTickCount.fetch_add(1, std::memory_order_relaxed);
 +    g_platformThread.store(pthread_self(), std::memory_order_release);
 +#endif
-     // Run any work the gl64 bridge (or others) deferred to the main thread —
-     // e.g. SDL_CreateWindow for the hidden GL target. Done unconditionally (even
-     // with no sink) so a headless-but-GL path still drains.
++    // Run deferred GL work here only until the dedicated GL worker exists.
++    // After that the worker owns the WebGL context and drains the same queue
++    // through its pthread mailbox; draining here too would execute GL
++    // on the wrong thread and race the worker.
++#ifdef __EMSCRIPTEN__
++    if (!g_glWorkerStarted.load(std::memory_order_acquire))
++#endif
      drainMainThreadWork();
      if (g_xwirePresentSink) {
 +        XWireServer::instance().applyHostResize();
          // Coalesced present: the wire server's draw handlers (PutImage bands,
          // CopyArea, text, map/unmap) only mark the scene dirty; the one full
          // composite per tick happens here. Lock-free no-op when nothing drew,
+@@ -558,3 +762,38 @@ void tickXWirePresent() {
+ }
+ 
+ #endif // BOXEDWINE_GUEST_X64
++
++#ifdef __EMSCRIPTEN__
++// Main-thread hop delay diagnostics. Indexes: 0 count,1 average ms,
++// 2 max ms,3 >2ms,4 >5ms,5 >10ms,6 >20ms. Non-resetting.
++extern "C" EMSCRIPTEN_KEEPALIVE double bw64_mtw_stat(int which) {
++    double count = (double)g_mtwCount.load(std::memory_order_relaxed);
++    switch (which) {
++        case 0: return count;
++        case 1: return count ? g_mtwTotalDelay.load(std::memory_order_relaxed) / count : 0.0;
++        case 2: return g_mtwMaxDelay.load(std::memory_order_relaxed);
++        case 3: return (double)g_mtwOver2.load(std::memory_order_relaxed);
++        case 4: return (double)g_mtwOver5.load(std::memory_order_relaxed);
++        case 5: return (double)g_mtwOver10.load(std::memory_order_relaxed);
++        case 6: return (double)g_mtwOver20.load(std::memory_order_relaxed);
++        case 7: return (double)g_mtwExecCount.load(std::memory_order_relaxed);
++        case 8: {
++            double ec = (double)g_mtwExecCount.load(std::memory_order_relaxed);
++            return ec ? g_mtwExecTotal.load(std::memory_order_relaxed) / ec : 0.0;
++        }
++        case 9: return g_mtwExecMax.load(std::memory_order_relaxed);
++        case 10: return (double)g_mtwExecOver2.load(std::memory_order_relaxed);
++        case 11: return (double)g_mtwExecOver5.load(std::memory_order_relaxed);
++        case 12: return (double)g_mtwExecOver10.load(std::memory_order_relaxed);
++        case 13: return (double)g_xwireTickCount.load(std::memory_order_relaxed);
++        case 14: return (double)g_mtwDrainCalls.load(std::memory_order_relaxed);
++        default: return 0.0;
++    }
++}
++#endif
++
++#ifdef __EMSCRIPTEN__
++extern "C" EMSCRIPTEN_KEEPALIVE void bw64_xwire_drain() {
++    drainMainThreadWork();
++}
++#endif
 diff --git a/source/x11wire/xwireserver.cpp b/source/x11wire/xwireserver.cpp
 index 71aef6f2..60c4770d 100644
 --- a/source/x11wire/xwireserver.cpp
