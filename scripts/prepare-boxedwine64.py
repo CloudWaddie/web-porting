@@ -88,6 +88,19 @@ def main():
             "-march=x86-64", "-mno-avx", "-mno-avx2",
             "-nostdlib", "-ffreestanding", "-Wl,-soname,libGL.so.1", "-o", library, guest_shim,
         ], check=True)
+        alsa_library = stage / "libasound.so.2"
+        # Geometry Dash uses WineALSA only as a route back into /dev/dsp. The
+        # full glibc libasound loads its generic config/plugin/oss stack, whose
+        # worker threads dominated guest CPU during startup. Replace it with a
+        # tiny version-compatible direct-OSS implementation in the runtime
+        # overlay; the original rootfs remains byte-for-byte unchanged.
+        subprocess.run([
+            "x86_64-linux-gnu-gcc", "-shared", "-fPIC", "-O2",
+            "-march=x86-64", "-mno-avx", "-mno-avx2",
+            "-Wl,-soname,libasound.so.2",
+            "-Wl,--version-script=" + str(ROOT / "advanced" / "miniasound.map"),
+            "-o", alsa_library, ROOT / "advanced" / "miniasound.c",
+        ], check=True)
         true_source = stage / "bw64true.c"
         true_source.write_text("int main(void) { return 0; }\n")
         true_binary = stage / "bw64true"
@@ -98,6 +111,7 @@ def main():
         with ZipFile(overlay, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
             for base in ("lib", "usr/lib"):
                 archive.write(library, base + "/x86_64-linux-gnu/libGL.so.1")
+                archive.write(alsa_library, base + "/x86_64-linux-gnu/libasound.so.2")
             archive.write(true_binary, "bin/bw64true")
         manifest = overlay.with_suffix(".zip.manifest.json")
         manifest.write_text(json.dumps({"totalBytes": overlay.stat().st_size, "parts": [overlay.name]}))
