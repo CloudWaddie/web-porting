@@ -323,6 +323,18 @@ index aa2b2fef..5be31b8a 100644
  #else
      // Compiled out (measured ~4% on cpu_bench from code-layout displacement
      // alone — pay it only when the Phase 2 block executor buys it back).
+diff --git a/include/ripSampler.h b/include/ripSampler.h
+index 510927e8..db83ad6b 100644
+--- a/include/ripSampler.h
++++ b/include/ripSampler.h
+@@ -54,6 +54,7 @@ void ripSamplerReleaseSlot(int slot);
+ // can be resolved to file+offset. Called from the file-backed mmap path (DSO/PE
+ // segments) and the ELF loader (the initial wine64/ld.so/glibc images).
+ void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path);
++bool ripSamplerResolve(int pid, U64 rip, std::string& outBase, U64& outOff);
+ 
+ // Drop all module ranges for pid (execve replaces the address space — stale
+ // ranges would mis-attribute the next image's RIPs).
 diff --git a/platform/sdl/kdspaudio.cpp b/platform/sdl/kdspaudio.cpp
 index 70acdd23..1878f8f1 100644
 --- a/platform/sdl/kdspaudio.cpp
@@ -2276,6 +2288,61 @@ index f8d6017f..6eb4b039 100644
  // ---- --x64-blockfuzz ------------------------------------------------------
  // Random sequences built ONLY from instruction forms the block builder
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
+diff --git a/source/emulation/cpu/normal/ripSampler.cpp b/source/emulation/cpu/normal/ripSampler.cpp
+index 35a83de8..82c46404 100644
+--- a/source/emulation/cpu/normal/ripSampler.cpp
++++ b/source/emulation/cpu/normal/ripSampler.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "ripSampler.h"
+ #include "cpu64.h"
++#include "kmemory64.h"
+ #include "ksystem.h"
+ 
+ #include <atomic>
+@@ -113,7 +114,7 @@ void ripSamplerClearPid(int pid) {
+     g_modRanges.erase(pid);
+ }
+ 
+-static bool ripSamplerResolve(int pid, U64 rip, std::string& outBase, U64& outOff) {
++bool ripSamplerResolve(int pid, U64 rip, std::string& outBase, U64& outOff) {
+     std::lock_guard<std::mutex> lk(g_modMutex);
+     auto it = g_modRanges.find(pid);
+     if (it == g_modRanges.end()) return false;
+@@ -167,6 +168,33 @@ static void ripSamplerLoop() {
+                          (unsigned long long)rip,
+                          res ? hbBase.c_str() : "(unmapped)", res ? "+" : " @",
+                          (unsigned long long)(res ? hbOff : rip));
++                // Diagnostic-only coarse stack scan. JIT locals mean rsp can lag
++                // the true guest stack inside a trace, but at trace boundaries it
++                // is accurate enough to identify which library called hot libc
++                // helpers such as glob/getgrnam. Keep behind BW64_RIPSTACK because
++                // resolving every qword is far too noisy for normal profiling.
++                static const bool stackScan = std::getenv("BW64_RIPSTACK") != nullptr;
++                if (stackScan && c->memory && dIns > g_spinInsnThreshold / 4) {
++                    U64 rsp = c->reg[X64_RSP].u64;
++                    std::string frames;
++                    int frameCount = 0;
++                    for (U64 sp = rsp; sp < rsp + 0x1000 && frameCount < 8; sp += 8) {
++                        U64 value = 0;
++                        value = c->memory->readq(sp);
++                        std::string base; U64 off = 0;
++                        if (ripSamplerResolve(g_slots[i].pid, value, base, off)) {
++                            if (!frames.empty()) frames += ",";
++                            char hexbuf[32];
++                            snprintf(hexbuf, sizeof(hexbuf), "0x%llx", (unsigned long long)off);
++                            frames += base + "+" + hexbuf;
++                            frameCount++;
++                        }
++                    }
++                    if (frames.empty()) frames = "none";
++                    klog_fmt("RIPSTACK pid=%d tid=%d rsp=0x%llx frames=%s",
++                             g_slots[i].pid, g_slots[i].tid,
++                             (unsigned long long)rsp, frames.c_str());
++                }
+             }
+ 
+             L.rip = rip;
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
 index 00000000..c98d312a
@@ -5454,29 +5521,1045 @@ index c8712275..2d0e4a9f 100644
          if (typeof growMemViews === 'function') growMemViews();
          HEAPU8.set(src.subarray(0, n), Number(dstAddr));
 diff --git a/source/kernel/devs/devdsp.cpp b/source/kernel/devs/devdsp.cpp
-index 4ee2bc32..99658627 100644
+index 4ee2bc32..1e7eeb54 100644
 --- a/source/kernel/devs/devdsp.cpp
 +++ b/source/kernel/devs/devdsp.cpp
-@@ -233,14 +233,16 @@ U32 DevDsp::ioctl64(U32 request, U64 argAddr, KMemory64* mem) {
-     case 0x5010: // SNDCTL_DSP_SETTRIGGER — playback runs freely; accept.
-         return 0;
-     case 0x5012: { // SNDCTL_DSP_GETOPTR (count_info)
+@@ -1,495 +1,540 @@
+-/*
+- *  Copyright (C) 2012-2025  The BoxedWine Team
+- *
+- *  This program is free software; you can redistribute it and/or modify
+- *  it under the terms of the GNU General Public License as published by
+- *  the Free Software Foundation; either version 2 of the License, or
+- *  (at your option) any later version.
+- *
+- *  This program is distributed in the hope that it will be useful,
+- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *  GNU General Public License for more details.
+- *
+- *  You should have received a copy of the GNU General Public License
+- *  along with this program; if not, write to the Free Software
+- *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+- */
+-
+-#include "boxedwine.h"
+-
+-#include "kscheduler.h"
+-#include "../../io/fsvirtualopennode.h"
+-#include "oss.h"
+-#ifdef BOXEDWINE_GUEST_X64
+-#include "kmemory64.h"
+-#endif
+-#include <algorithm>
+-#include <math.h>
+-#include <string.h>
+-#include "kdspaudio.h"
+-
+-#ifdef __EMSCRIPTEN__
+-// 48000 like native: SDL2's emscripten audio feeds WebAudio, which resamples
+-// any rate natively — the old 11025 cap predates that and broke the M5 ALSA
+-// bridge (pcm_oss requests 22050/44100, sees the clamped write-back, -EINVAL,
+-// and winealsa's stream create fails => waveOutOpen NOTENABLED).
+-static U32 dspMaxOutputFreq = 48000;
+-static const U32 DSP_DEFAULT_FRAGMENT_SIZE = 1024;
+-#else
+-static U32 dspMaxOutputFreq = 48000;
+-static const U32 DSP_DEFAULT_FRAGMENT_SIZE = 4096;
+-#endif
+-static const U32 DSP_DEFAULT_FRAGMENT_COUNT = 8;
+-
+-class DevDsp : public FsVirtualOpenNode {
+-public:
+-    DevDsp(const std::shared_ptr<FsNode>& node, U32 flags) : FsVirtualOpenNode(node, flags) {                
+-        this->audio = KDspAudio::createDspAudio();
+-        this->freq = 11025;
+-        this->channels = 1;
+-        this->format = AFMT_U8;
+-        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
+-    } 
+-    virtual ~DevDsp() {this->audio->closeAudio();}
+-
+-    // From FsOpenNode
+-    bool setLength(S64 length) override;
+-    U32 ioctl(KThread* thread, U32 request) override;
+-    U32 ioctl64(U32 request, U64 argAddr, KMemory64* mem) override;
+-    U32 readNative(U8* buffer, U32 len) override;
+-    U32 writeNative(U8* buffer, U32 len) override;
+-    void waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) override;
+-    bool isWriteReady() override;
+-
+-    std::shared_ptr<KDspAudio> audio;
+-    U32 freq;
+-    U32 channels;
+-    U32 format;
+-    U32 fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
+-    U32 bytesWritten = 0;
+-    U32 lastOutputBlocks = 0;
+-
+-private:
+-    U32 getEffectiveBufferCapacity();
+-    U32 getUsedBufferSize();
+-    U32 getAvailableBufferSize();
+-};
+-
+-
+-void dspShutdown() {
+-    KDspAudio::shutdown();
+-}
+-
+-void dspSetMaxOutputFreq(U32 freq) {
+-#ifdef __EMSCRIPTEN__
+-    if (freq == 11025 || freq == 22050) {
+-        dspMaxOutputFreq = freq;
+-    } else {
+-        kwarn_fmt("Unsupported Emscripten audio frequency %d, using %d", freq, dspMaxOutputFreq);
+-    }
+-#else
+-    dspMaxOutputFreq = freq;
+-#endif
+-}
+-
+-bool DevDsp::setLength(S64 len) {
+-    return false;
+-}
+-
+-U32 DevDsp::readNative(U8* buffer, U32 len){
+-    return 0;
+-}
+-
+-U32 DevDsp::writeNative(U8* buffer, U32 len) {    
+-    if (!this->audio->isOpen()) {
+-        this->audio->openAudio(this->format, this->freq, this->channels);
+-    }
+-    U32 result = this->audio->writeAudio(buffer, len);
+-    if ((S32)result > 0) {
+-        this->bytesWritten += result;
+-    }
+-    return result;
+-}
+-
+-U32 DevDsp::getEffectiveBufferCapacity() {
+-    U32 capacity = this->audio->getBufferCapacity();
+-    U32 fragmentCapacity = this->audio->getFragmentSize() * this->fragmentCount;
+-    return std::min(capacity, fragmentCapacity ? fragmentCapacity : capacity);
+-}
+-
+-U32 DevDsp::getUsedBufferSize() {
+-    return std::min(this->audio->getBufferSize(), this->getEffectiveBufferCapacity());
+-}
+-
+-U32 DevDsp::getAvailableBufferSize() {
+-    return this->getEffectiveBufferCapacity() - this->getUsedBufferSize();
+-}
+-
+-bool DevDsp::isWriteReady() {
+-    return this->getAvailableBufferSize() >= this->audio->getFragmentSize();
+-}
+-
+-// 64-bit-guest OSS ioctls (M5 sound bridge). alsa-lib's pcm_oss plugin (the
+-// wine winealsa -> libasound -> /dev/dsp route) drives the device with the
+-// classic OSS ioctl set; the 32-bit ioctl() above can't serve a 64-bit guest
+-// because it reads/writes the arg through the 32-bit KMemory. This mirrors the
+-// same state logic with the arg accessed через the guest-64 address space.
+-// Unknown requests klog once per value so the next missing ioctl is visible.
+-U32 DevDsp::ioctl64(U32 request, U64 argAddr, KMemory64* mem) {
+-    bool write = (request & 0x80000000) != 0;
+-    switch (request & 0xFFFF) {
+-    case 0x5000: // SNDCTL_DSP_RESET
+-        this->audio->closeAudio();
+-        this->freq = 8000;
+-        this->channels = 1;
+-        this->format = AFMT_U8;
+-        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
+-        this->fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
+-        this->bytesWritten = 0;
+-        this->lastOutputBlocks = 0;
+-        return 0;
+-    case 0x5001: // SNDCTL_DSP_SYNC — drain; our sink paces via the SDL callback,
+-        return 0; // pending bytes keep playing, so report done immediately.
+-    case 0x5002: { // SNDCTL_DSP_SPEED
+-        U32 oldFreq = this->freq;
+-        this->freq = std::min(mem->readd(argAddr), dspMaxOutputFreq);
+-        if (oldFreq != this->freq) {
+-            this->audio->closeAudio();
+-        }
+-        if (write) mem->writed(argAddr, this->freq);
+-        return 0;
+-    }
+-    case 0x5003: { // SNDCTL_DSP_STEREO
+-        U32 fmt = mem->readd(argAddr);
+-        if (fmt != (U32)(this->channels - 1)) {
+-            this->audio->closeAudio();
+-        }
+-        this->channels = (fmt == 1) ? 2 : 1;
+-        if (write) mem->writed(argAddr, this->channels - 1);
+-        return 0;
+-    }
+-    case 0x5005: { // SNDCTL_DSP_SETFMT
+-        U32 fmt = mem->readd(argAddr);
+-        if (fmt != AFMT_QUERY && fmt != this->format) {
+-            this->audio->closeAudio();
+-        }
+-        switch (fmt) {
+-        case AFMT_QUERY: break;
+-        case AFMT_S16_LE: this->format = AFMT_S16_LE; break;
+-        case AFMT_S16_BE: this->format = AFMT_S16_BE; break;
+-        case AFMT_S8:     this->format = AFMT_S8; break;
+-        case AFMT_U16_LE: this->format = AFMT_U16_LE; break;
+-        case AFMT_U16_BE: this->format = AFMT_U16_BE; break;
+-        case AFMT_FLOAT:  this->format = AFMT_S16_LE; break;
+-        default:          this->format = AFMT_U8; break;
+-        }
+-        if (write) mem->writed(argAddr, this->format);
+-        return 0;
+-    }
+-    case 0x5006: { // SOUND_PCM_WRITE_CHANNELS
+-        U32 ch = mem->readd(argAddr);
+-        if (ch != this->channels) {
+-            this->audio->closeAudio();
+-        }
+-        this->channels = (ch == 1) ? 1 : 2;
+-        if (write) mem->writed(argAddr, this->channels);
+-        return 0;
+-    }
+-    case 0x500A: { // SNDCTL_DSP_SETFRAGMENT
+-        U32 value = mem->readd(argAddr);
+-        U32 shift = value & 0xFFFF;
+-        U32 count = value >> 16;
+-        if (shift > 15) shift = 15;
+-        this->audio->setFragmentSize(1 << shift);
+-        this->fragmentCount = std::clamp(count, (U32)2, (U32)64);
+-        return 0;
+-    }
+-    case 0x500B: // SNDCTL_DSP_GETFMTS
+-        mem->writed(argAddr, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_LE | AFMT_U16_BE);
+-        return 0;
+-    case 0x500C: { // SNDCTL_DSP_GETOSPACE (audio_buf_info)
+-        U32 capacity = this->getEffectiveBufferCapacity();
+-        U32 used = this->getUsedBufferSize();
+-        U32 available = capacity - used;
+-        U32 frag = this->audio->getFragmentSize();
+-        mem->writed(argAddr, frag ? available / frag : 0);      // fragments
+-        mem->writed(argAddr + 4, frag ? capacity / frag : 0);   // fragstotal
+-        mem->writed(argAddr + 8, frag);                         // fragsize
+-        mem->writed(argAddr + 12, available);                   // bytes
+-        return 0;
+-    }
+-    case 0x500D: { // SNDCTL_DSP_GETISPACE — no capture; report an empty buffer
+-        U32 frag = this->audio->getFragmentSize();
+-        mem->writed(argAddr, 0);
+-        mem->writed(argAddr + 4, this->fragmentCount);
+-        mem->writed(argAddr + 8, frag);
+-        mem->writed(argAddr + 12, 0);
+-        return 0;
+-    }
+-    case 0x500F: // SNDCTL_DSP_GETCAPS
+-        mem->writed(argAddr, DSP_CAP_TRIGGER);
+-        return 0;
+-    case 0x5010: // SNDCTL_DSP_SETTRIGGER — playback runs freely; accept.
+-        return 0;
+-    case 0x5012: { // SNDCTL_DSP_GETOPTR (count_info)
+-        U32 fragmentSize = this->audio->getFragmentSize();
+-        U32 currentBlocks = fragmentSize ? this->bytesWritten / fragmentSize : 0;
+-        U32 blocks = currentBlocks - this->lastOutputBlocks;
+-        this->lastOutputBlocks = currentBlocks;
+-        U32 capacity = this->getEffectiveBufferCapacity();
+-        mem->writed(argAddr, this->bytesWritten);
+-        mem->writed(argAddr + 4, blocks);
+-        mem->writed(argAddr + 8, capacity ? this->bytesWritten % capacity : 0);
+-        return 0;
+-    }
+-    case 0x5016: // SNDCTL_DSP_SETDUPLEX
+-        return (U32)-K_EINVAL;
+-    case 0x5017: // SNDCTL_DSP_GETODELAY
+-        mem->writed(argAddr, this->getUsedBufferSize());
+-        return 0;
+-    default:
+-        klog_fmt("DevDsp::ioctl64: unimplemented OSS ioctl 0x%x (len=%d dir=%c%c)",
+-                 request & 0xFFFF, (request >> 16) & 0x3FFF,
+-                 (request & 0x40000000) ? 'R' : '-', write ? 'W' : '-');
+-        return (U32)-K_ENOTTY;
+-    }
+-}
+-
+-U32 DevDsp::ioctl(KThread* thread, U32 request) {
+-    U32 len = (request >> 16) & 0x3FFF;
+-    CPU* cpu = thread->cpu;
+-    KMemory* memory = thread->memory;
+-
+-    //BOOL read = request & 0x40000000;
+-    bool write = (request & 0x80000000)!=0;
+-
+-    switch (request & 0xFFFF) {
+-    case 0x5000: // SNDCTL_DSP_RESET
+-        this->audio->closeAudio();
+-        this->freq = 8000;
+-        this->channels = 1;
+-        this->format = AFMT_U8;
+-        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
+-        this->fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
+-        this->bytesWritten = 0;
+-        this->lastOutputBlocks = 0;
+-        return 0;
+-    case 0x5002: { // SNDCTL_DSP_SPEED 
+-        if (len!=4) {
+-            kpanic("SNDCTL_DSP_SPEED was expecting a len of 4");
+-        }
+-		U32 oldFreq = this->freq;
+-		this->freq = std::min(memory->readd(IOCTL_ARG1), dspMaxOutputFreq);
+-        if (oldFreq != this->freq) {
+-            this->audio->closeAudio();
+-        }
+-		if (write)
+-            memory->writed(IOCTL_ARG1, this->freq);
+-        return 0;
+-    }
+-    case 0x5003: { // SNDCTL_DSP_STEREO
+-        if (len!=4) {
+-            kpanic("SNDCTL_DSP_STEREO was expecting a len of 4");
+-        }
+-        U32 fmt = memory->readd(IOCTL_ARG1);
+-        if (fmt != (U32)(this->channels - 1)) {
+-            this->audio->closeAudio();
+-        }
+-        if (fmt == 0) {
+-            this->channels = 1;
+-        } else if (fmt == 1) {
+-            this->channels = 2;
+-        } else {
+-            kpanic_fmt("SNDCTL_DSP_STEREO wasn't expecting a value of %d", fmt);
+-        }
+-        if (write)
+-            memory->writed(IOCTL_ARG1, this->channels - 1);
+-        return 0;
+-    }
+-    case 0x5005: { // SNDCTL_DSP_SETFMT 
+-        if (len!=4) {
+-            kpanic("SNDCTL_DSP_SETFMT was expecting a len of 4");
+-        }
+-        U32 fmt = memory->readd(IOCTL_ARG1);
+-		if (fmt != AFMT_QUERY && fmt != this->format) {
+-            this->audio->closeAudio();
+-        }
+-        switch (fmt) {
+-        case AFMT_QUERY:
+-            break;
+-        case AFMT_MU_LAW:
+-        case AFMT_A_LAW:
+-        case AFMT_IMA_ADPCM:
+-        case AFMT_U8:
+-			this->format = AFMT_U8;
+-            break;
+-        case AFMT_S16_LE:
+-			this->format = AFMT_S16_LE;
+-            break;
+-        case AFMT_S16_BE:
+-			this->format = AFMT_S16_BE;
+-            break;
+-        case AFMT_S8:
+-			this->format = AFMT_S8;
+-            break;
+-        case AFMT_U16_LE:
+-			this->format = AFMT_U16_LE;
+-            break;
+-        case AFMT_U16_BE:
+-			this->format = AFMT_U16_BE;
+-            break;
+-        case AFMT_MPEG:
+-			this->format = AFMT_U8;
+-            break;
+-        case AFMT_FLOAT:
+-            this->format = AFMT_S16_LE;
+-            break;
+-        }
+-        if (write)
+-            memory->writed(IOCTL_ARG1, this->format);
+-		else if (this->format != fmt) {
+-            kpanic("SNDCTL_DSP_SETFMT dspFmt!=fmt and can't write result");
+-        }
+-        return 0;
+-        }
+-    case 0x5006: {// SOUND_PCM_WRITE_CHANNELS
+-        U32 channels = memory->readd(IOCTL_ARG1);
+-		if (channels != this->channels) {
+-            this->audio->closeAudio();
+-        }
+-        if (channels==1) {
+-            this->channels = 1;
+-        } else if (channels == 2) {
+-            this->channels = 2;
+-        } else {
+-            this->channels = 2;
+-        }
+-        if (write)
+-            memory->writed(IOCTL_ARG1, this->channels);
+-        return 0;
+-        }
+-    case 0x500A: { // SNDCTL_DSP_SETFRAGMENT
+-        U32 value = memory->readd(IOCTL_ARG1);
+-        U32 shift = value & 0xFFFF;
+-        U32 count = value >> 16;
+-        if (shift > 15) {
+-            shift = 15;
+-        }
+-        this->audio->setFragmentSize(1 << shift);
+-        this->fragmentCount = std::clamp(count, (U32)2, (U32)64);
+-        return 0;
+-    }
+-    case 0x500B: // SNDCTL_DSP_GETFMTS
+-        memory->writed(IOCTL_ARG1, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_LE | AFMT_U16_BE);
+-        return 0;
+-
+-		//typedef struct audio_buf_info {
+-		//	int fragments;     /* # of available fragments (partially usend ones not counted) */
+-		//	int fragstotal;    /* Total # of fragments allocated */
+-		//	int fragsize;      /* Size of a fragment in bytes */
+-		//
+-		//	int bytes;         /* Available space in bytes (includes partially used fragments) */
+-		//	/* Note! 'bytes' could be more than fragments*fragsize */
+-		//} audio_buf_info;
+-
+-    case 0x500C: // SNDCTL_DSP_GETOSPACE
+-    {
+-        U32 capacity = this->getEffectiveBufferCapacity();
+-        U32 used = this->getUsedBufferSize();
+-        U32 available = capacity - used;
+-        memory->writed(IOCTL_ARG1, available / this->audio->getFragmentSize()); // fragments
+-        memory->writed(IOCTL_ARG1 + 4, capacity / this->audio->getFragmentSize());
+-        memory->writed(IOCTL_ARG1 + 8, this->audio->getFragmentSize());
+-        memory->writed(IOCTL_ARG1 + 12, available);
+-        return 0;
+-    }
+-    case 0x500F: // SNDCTL_DSP_GETCAPS
+-        memory->writed(IOCTL_ARG1, DSP_CAP_TRIGGER);
+-        return 0;
+-    case 0x5010: // SNDCTL_DSP_SETTRIGGER
+-        /*
+-        if (readd(IOCTL_ARG1) & PCM_ENABLE_OUTPUT) {
+-            if (sdlSoundEnabled) {
+-                SDL_PauseAudio(0);
+-            }
+-			this->data->pauseAtLen = 0xFFFFFFFF;
+-        } else {            
+-			this->data->pauseAtLen = (U32)audioBuffer.size();
+-			if (this->data->pauseAtLen == 0) {
+-                if (sdlSoundEnabled) {
+-                    SDL_PauseAudio(0);
+-                }
+-            }
+-        }
+-        */
+-        klog("DevDsp::ioctl was not expecting SNDCTL_DSP_SETTRIGGER");
+-        return 0;
+-    case 0x5012: { // SNDCTL_DSP_GETOPTR
+-        U32 fragmentSize = this->audio->getFragmentSize();
+-        U32 currentBlocks = fragmentSize ? this->bytesWritten / fragmentSize : 0;
+-        U32 blocks = currentBlocks - this->lastOutputBlocks;
+-        this->lastOutputBlocks = currentBlocks;
+-        U32 capacity = this->getEffectiveBufferCapacity();
+-        memory->writed(IOCTL_ARG1, this->bytesWritten); // Total # of bytes written
+-        memory->writed(IOCTL_ARG1 + 4, blocks); // # of fragment transitions since last time
+-        memory->writed(IOCTL_ARG1 + 8, capacity ? this->bytesWritten % capacity : 0); // Current DMA pointer value
+-        return 0;
+-    }
+-    case 0x5016: // SNDCTL_DSP_SETDUPLEX
+-        return -K_EINVAL;
+-    case 0x5017: // SNDCTL_DSP_GETODELAY
+-        memory->writed(IOCTL_ARG1, this->getUsedBufferSize());
+-        return 0;
+-    case 0x580C: // SNDCTL_ENGINEINFO
+-        if (write) {
+-            U32 p = IOCTL_ARG1;
+-            p+=4; // int dev; /* Audio device number */
+-            memory->strcpy(p, "BoxedWine audio"); p+=64; // oss_devname_t name;
+-            memory->writed(p, 0); p+=4; // int busy; /* 0, OPEN_READ, OPEN_WRITE or OPEN_READWRITE */
+-            memory->writed(p, -1); p+=4; // int pid;
+-            memory->writed(p, PCM_CAP_OUTPUT); p+=4; // int caps;			/* PCM_CAP_INPUT, PCM_CAP_OUTPUT */
+-            memory->writed(p, 0); p+=4; // int iformats
+-            memory->writed(p, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_BE); p+=4; // int oformats;
+-            memory->writed(p, 0); p+=4; // int magic;			/* Reserved for internal use */
+-            memory->strcpy(p, ""); p+=64; // oss_cmd_t cmd;		/* Command using the device (if known) */
+-            memory->writed(p, 0); p+=4; // int card_number;
+-            memory->writed(p, 0); p+=4; // int port_number;
+-            memory->writed(p, 0); p+=4; // int mixer_dev;
+-            memory->writed(p, 0); p+=4; // int legacy_device;		/* Obsolete field. Replaced by devnode */
+-            memory->writed(p, 1); p+=4; // int enabled;			/* 1=enabled, 0=device not ready at this moment */
+-            memory->writed(p, 0); p+=4; // int flags;			/* For internal use only - no practical meaning */
+-            memory->writed(p, 11025); p += 4; // int min_rate
+-            memory->writed(p, dspMaxOutputFreq); p+=4; // max_rate;	/* Sample rate limits */
+-            memory->writed(p, 1); p+=4; // int min_channels
+-            memory->writed(p, 2); p+=4; // max_channels;	/* Number of channels supported */
+-            memory->writed(p, 0); p+=4; // int binding;			/* DSP_BIND_FRONT, etc. 0 means undefined */
+-            memory->writed(p, 0); p+=4; // int rate_source;
+-            memory->strcpy(p, ""); p+=32; // oss_handle_t handle;
+-            memory->writed(p, 0); p+=4; // unsigned int nrates
+-            for (int i=0;i<20;i++) {
+-                memory->writed(p, 0); p+=4; // rates[20];	/* Please read the manual before using these */
+-            }
+-            memory->strcpy(p, ""); p+=64; // oss_longname_t song_name;	/* Song name (if given) */
+-            memory->strcpy(p, ""); p+=16; // oss_label_t label;		/* Device label (if given) */
+-            memory->writed(p, -1); p+=4; // int latency;			/* In usecs, -1=unknown */
+-            memory->strcpy(p, "/dev/dsp"); p+=16; // oss_devnode_t devnode;	/* Device special file name (absolute path) */
+-            memory->writed(p, 0); p+=4; // int next_play_engine;		/* Read the documentation for more info */
+-            memory->writed(p, 0); // int next_rec_engine;		/* Read the documentation for more info */
+-            return 0;
+-        }        
+-    }
+-    return -K_ENODEV;
+-}
+-
+-void DevDsp::waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) {
+-    if (events & K_POLLOUT) {
+-        if (this->isWriteReady()) {
+-            BOXEDWINE_CONDITION_SIGNAL_ALL(parentCondition);
+-        }
+-    }
+-}
+-
+-FsOpenNode* openDevDsp(const std::shared_ptr<FsNode>& node, U32 flags, U32 data) {
+-    return new DevDsp(node, flags);
+-}
++/*
++ *  Copyright (C) 2012-2025  The BoxedWine Team
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
++ */
++
++#include "boxedwine.h"
++
++#include "kscheduler.h"
++#include "../../io/fsvirtualopennode.h"
++#include "oss.h"
++#ifdef BOXEDWINE_GUEST_X64
++#include "kmemory64.h"
++#endif
++#include <algorithm>
++#include <math.h>
++#include <string.h>
++#include "kdspaudio.h"
++#include <SDL.h>
++
++#ifdef __EMSCRIPTEN__
++// 48000 like native: SDL2's emscripten audio feeds WebAudio, which resamples
++// any rate natively — the old 11025 cap predates that and broke the M5 ALSA
++// bridge (pcm_oss requests 22050/44100, sees the clamped write-back, -EINVAL,
++// and winealsa's stream create fails => waveOutOpen NOTENABLED).
++static U32 dspMaxOutputFreq = 48000;
++static const U32 DSP_DEFAULT_FRAGMENT_SIZE = 1024;
++#else
++static U32 dspMaxOutputFreq = 48000;
++static const U32 DSP_DEFAULT_FRAGMENT_SIZE = 4096;
++#endif
++static const U32 DSP_DEFAULT_FRAGMENT_COUNT = 8;
++
++class DevDsp : public FsVirtualOpenNode {
++public:
++    DevDsp(const std::shared_ptr<FsNode>& node, U32 flags) : FsVirtualOpenNode(node, flags),
++        bufferCond(std::make_shared<BoxedWineCondition>(B("DevDsp::bufferCond"))) {
++        this->audio = KDspAudio::createDspAudio();
++        this->freq = 11025;
++        this->channels = 1;
++        this->format = AFMT_U8;
++        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
++        registerDspInstance(this);
++    }
++    virtual ~DevDsp() {unregisterDspInstance(this); this->audio->closeAudio();}
++
++    // From FsOpenNode
++    bool setLength(S64 length) override;
++    U32 ioctl(KThread* thread, U32 request) override;
++    U32 ioctl64(U32 request, U64 argAddr, KMemory64* mem) override;
++    U32 readNative(U8* buffer, U32 len) override;
++    U32 writeNative(U8* buffer, U32 len) override;
++    void waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) override;
++    bool isWriteReady() override;
++
++    std::shared_ptr<KDspAudio> audio;
++    U32 freq;
++    U32 channels;
++    U32 format;
++    U32 fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
++    BOXEDWINE_CONDITION bufferCond;
++    U32 bytesWritten = 0;
++    U32 lastOutputBlocks = 0;
++
++private:
++    static void registerDspInstance(DevDsp* dsp);
++    static void unregisterDspInstance(DevDsp* dsp);
++    U32 getEffectiveBufferCapacity();
++    U32 getUsedBufferSize();
++    U32 getAvailableBufferSize();
++};
++
++
++// OSS playback drains in real time, so a guest poll/select on /dev/dsp must be
++// event-driven rather than waking every few milliseconds. There is no host audio
++// callback in SDL_QueueAudio mode, so this lightweight timer checks whether a
++// fragment became available and signals only the devices that are ready.
++static std::vector<DevDsp*> dspInstances;
++static BOXEDWINE_MUTEX dspInstancesMutex;
++static SDL_TimerID dspEventTimer = 0;
++
++static Uint32 SDLCALL dspEventTimerCb(Uint32 interval, void*) {
++    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(dspInstancesMutex);
++    for (DevDsp* dsp : dspInstances) {
++        if (dsp->isWriteReady()) {
++            BOXEDWINE_CRITICAL_SECTION_WITH_CONDITION(dsp->bufferCond);
++            BOXEDWINE_CONDITION_SIGNAL_ALL(dsp->bufferCond);
++        }
++    }
++    return interval;
++}
++
++void DevDsp::registerDspInstance(DevDsp* dsp) {
++    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(dspInstancesMutex);
++    dspInstances.push_back(dsp);
++    if (!dspEventTimer) {
++        if (!SDL_WasInit(SDL_INIT_TIMER)) SDL_InitSubSystem(SDL_INIT_TIMER);
++        dspEventTimer = SDL_AddTimer(5, dspEventTimerCb, nullptr);
++    }
++}
++
++void DevDsp::unregisterDspInstance(DevDsp* dsp) {
++    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(dspInstancesMutex);
++    dspInstances.erase(std::remove(dspInstances.begin(), dspInstances.end(), dsp), dspInstances.end());
++}
++
++void dspShutdown() {
++    KDspAudio::shutdown();
++}
++
++void dspSetMaxOutputFreq(U32 freq) {
++#ifdef __EMSCRIPTEN__
++    if (freq == 11025 || freq == 22050) {
++        dspMaxOutputFreq = freq;
++    } else {
++        kwarn_fmt("Unsupported Emscripten audio frequency %d, using %d", freq, dspMaxOutputFreq);
++    }
++#else
++    dspMaxOutputFreq = freq;
++#endif
++}
++
++bool DevDsp::setLength(S64 len) {
++    return false;
++}
++
++U32 DevDsp::readNative(U8* buffer, U32 len){
++    return 0;
++}
++
++U32 DevDsp::writeNative(U8* buffer, U32 len) {    
++    if (!this->audio->isOpen()) {
++        this->audio->openAudio(this->format, this->freq, this->channels);
++    }
++    U32 result = this->audio->writeAudio(buffer, len);
++    if ((S32)result > 0) {
++        this->bytesWritten += result;
++    }
++    return result;
++}
++
++U32 DevDsp::getEffectiveBufferCapacity() {
++    U32 capacity = this->audio->getBufferCapacity();
++    U32 fragmentCapacity = this->audio->getFragmentSize() * this->fragmentCount;
++    return std::min(capacity, fragmentCapacity ? fragmentCapacity : capacity);
++}
++
++U32 DevDsp::getUsedBufferSize() {
++    return std::min(this->audio->getBufferSize(), this->getEffectiveBufferCapacity());
++}
++
++U32 DevDsp::getAvailableBufferSize() {
++    return this->getEffectiveBufferCapacity() - this->getUsedBufferSize();
++}
++
++bool DevDsp::isWriteReady() {
++    return this->getAvailableBufferSize() >= this->audio->getFragmentSize();
++}
++
++// 64-bit-guest OSS ioctls (M5 sound bridge). alsa-lib's pcm_oss plugin (the
++// wine winealsa -> libasound -> /dev/dsp route) drives the device with the
++// classic OSS ioctl set; the 32-bit ioctl() above can't serve a 64-bit guest
++// because it reads/writes the arg through the 32-bit KMemory. This mirrors the
++// same state logic with the arg accessed через the guest-64 address space.
++// Unknown requests klog once per value so the next missing ioctl is visible.
++U32 DevDsp::ioctl64(U32 request, U64 argAddr, KMemory64* mem) {
++    bool write = (request & 0x80000000) != 0;
++    switch (request & 0xFFFF) {
++    case 0x5000: // SNDCTL_DSP_RESET
++        this->audio->closeAudio();
++        this->freq = 8000;
++        this->channels = 1;
++        this->format = AFMT_U8;
++        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
++        this->fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
++        this->bytesWritten = 0;
++        this->lastOutputBlocks = 0;
++        return 0;
++    case 0x5001: // SNDCTL_DSP_SYNC — drain; our sink paces via the SDL callback,
++        return 0; // pending bytes keep playing, so report done immediately.
++    case 0x5002: { // SNDCTL_DSP_SPEED
++        U32 oldFreq = this->freq;
++        this->freq = std::min(mem->readd(argAddr), dspMaxOutputFreq);
++        if (oldFreq != this->freq) {
++            this->audio->closeAudio();
++        }
++        if (write) mem->writed(argAddr, this->freq);
++        return 0;
++    }
++    case 0x5003: { // SNDCTL_DSP_STEREO
++        U32 fmt = mem->readd(argAddr);
++        if (fmt != (U32)(this->channels - 1)) {
++            this->audio->closeAudio();
++        }
++        this->channels = (fmt == 1) ? 2 : 1;
++        if (write) mem->writed(argAddr, this->channels - 1);
++        return 0;
++    }
++    case 0x5005: { // SNDCTL_DSP_SETFMT
++        U32 fmt = mem->readd(argAddr);
++        if (fmt != AFMT_QUERY && fmt != this->format) {
++            this->audio->closeAudio();
++        }
++        switch (fmt) {
++        case AFMT_QUERY: break;
++        case AFMT_S16_LE: this->format = AFMT_S16_LE; break;
++        case AFMT_S16_BE: this->format = AFMT_S16_BE; break;
++        case AFMT_S8:     this->format = AFMT_S8; break;
++        case AFMT_U16_LE: this->format = AFMT_U16_LE; break;
++        case AFMT_U16_BE: this->format = AFMT_U16_BE; break;
++        case AFMT_FLOAT:  this->format = AFMT_S16_LE; break;
++        default:          this->format = AFMT_U8; break;
++        }
++        if (write) mem->writed(argAddr, this->format);
++        return 0;
++    }
++    case 0x5006: { // SOUND_PCM_WRITE_CHANNELS
++        U32 ch = mem->readd(argAddr);
++        if (ch != this->channels) {
++            this->audio->closeAudio();
++        }
++        this->channels = (ch == 1) ? 1 : 2;
++        if (write) mem->writed(argAddr, this->channels);
++        return 0;
++    }
++    case 0x500A: { // SNDCTL_DSP_SETFRAGMENT
++        U32 value = mem->readd(argAddr);
++        U32 shift = value & 0xFFFF;
++        U32 count = value >> 16;
++        if (shift > 15) shift = 15;
++        this->audio->setFragmentSize(1 << shift);
++        this->fragmentCount = std::clamp(count, (U32)2, (U32)64);
++        return 0;
++    }
++    case 0x500B: // SNDCTL_DSP_GETFMTS
++        mem->writed(argAddr, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_LE | AFMT_U16_BE);
++        return 0;
++    case 0x500C: { // SNDCTL_DSP_GETOSPACE (audio_buf_info)
++        U32 capacity = this->getEffectiveBufferCapacity();
++        U32 used = this->getUsedBufferSize();
++        U32 available = capacity - used;
++        U32 frag = this->audio->getFragmentSize();
++        mem->writed(argAddr, frag ? available / frag : 0);      // fragments
++        mem->writed(argAddr + 4, frag ? capacity / frag : 0);   // fragstotal
++        mem->writed(argAddr + 8, frag);                         // fragsize
++        mem->writed(argAddr + 12, available);                   // bytes
++        return 0;
++    }
++    case 0x500D: { // SNDCTL_DSP_GETISPACE — no capture; report an empty buffer
++        U32 frag = this->audio->getFragmentSize();
++        mem->writed(argAddr, 0);
++        mem->writed(argAddr + 4, this->fragmentCount);
++        mem->writed(argAddr + 8, frag);
++        mem->writed(argAddr + 12, 0);
++        return 0;
++    }
++    case 0x500F: // SNDCTL_DSP_GETCAPS
++        mem->writed(argAddr, DSP_CAP_TRIGGER);
++        return 0;
++    case 0x5010: // SNDCTL_DSP_SETTRIGGER — playback runs freely; accept.
++        return 0;
++    case 0x5012: { // SNDCTL_DSP_GETOPTR (count_info)
 +        U32 used = this->getUsedBufferSize();
 +        U32 played = (used <= this->bytesWritten) ? (this->bytesWritten - used) : 0;
-         U32 fragmentSize = this->audio->getFragmentSize();
--        U32 currentBlocks = fragmentSize ? this->bytesWritten / fragmentSize : 0;
++        U32 fragmentSize = this->audio->getFragmentSize();
 +        U32 currentBlocks = fragmentSize ? played / fragmentSize : 0;
-         U32 blocks = currentBlocks - this->lastOutputBlocks;
-         this->lastOutputBlocks = currentBlocks;
-         U32 capacity = this->getEffectiveBufferCapacity();
--        mem->writed(argAddr, this->bytesWritten);
++        U32 blocks = currentBlocks - this->lastOutputBlocks;
++        this->lastOutputBlocks = currentBlocks;
++        U32 capacity = this->getEffectiveBufferCapacity();
 +        mem->writed(argAddr, played);
-         mem->writed(argAddr + 4, blocks);
--        mem->writed(argAddr + 8, capacity ? this->bytesWritten % capacity : 0);
++        mem->writed(argAddr + 4, blocks);
 +        mem->writed(argAddr + 8, capacity ? played % capacity : 0);
-         return 0;
-     }
-     case 0x5016: // SNDCTL_DSP_SETDUPLEX
++        return 0;
++    }
++    case 0x5016: // SNDCTL_DSP_SETDUPLEX
++        return (U32)-K_EINVAL;
++    case 0x5017: // SNDCTL_DSP_GETODELAY
++        mem->writed(argAddr, this->getUsedBufferSize());
++        return 0;
++    default:
++        klog_fmt("DevDsp::ioctl64: unimplemented OSS ioctl 0x%x (len=%d dir=%c%c)",
++                 request & 0xFFFF, (request >> 16) & 0x3FFF,
++                 (request & 0x40000000) ? 'R' : '-', write ? 'W' : '-');
++        return (U32)-K_ENOTTY;
++    }
++}
++
++U32 DevDsp::ioctl(KThread* thread, U32 request) {
++    U32 len = (request >> 16) & 0x3FFF;
++    CPU* cpu = thread->cpu;
++    KMemory* memory = thread->memory;
++
++    //BOOL read = request & 0x40000000;
++    bool write = (request & 0x80000000)!=0;
++
++    switch (request & 0xFFFF) {
++    case 0x5000: // SNDCTL_DSP_RESET
++        this->audio->closeAudio();
++        this->freq = 8000;
++        this->channels = 1;
++        this->format = AFMT_U8;
++        this->audio->setFragmentSize(DSP_DEFAULT_FRAGMENT_SIZE);
++        this->fragmentCount = DSP_DEFAULT_FRAGMENT_COUNT;
++        this->bytesWritten = 0;
++        this->lastOutputBlocks = 0;
++        return 0;
++    case 0x5002: { // SNDCTL_DSP_SPEED 
++        if (len!=4) {
++            kpanic("SNDCTL_DSP_SPEED was expecting a len of 4");
++        }
++		U32 oldFreq = this->freq;
++		this->freq = std::min(memory->readd(IOCTL_ARG1), dspMaxOutputFreq);
++        if (oldFreq != this->freq) {
++            this->audio->closeAudio();
++        }
++		if (write)
++            memory->writed(IOCTL_ARG1, this->freq);
++        return 0;
++    }
++    case 0x5003: { // SNDCTL_DSP_STEREO
++        if (len!=4) {
++            kpanic("SNDCTL_DSP_STEREO was expecting a len of 4");
++        }
++        U32 fmt = memory->readd(IOCTL_ARG1);
++        if (fmt != (U32)(this->channels - 1)) {
++            this->audio->closeAudio();
++        }
++        if (fmt == 0) {
++            this->channels = 1;
++        } else if (fmt == 1) {
++            this->channels = 2;
++        } else {
++            kpanic_fmt("SNDCTL_DSP_STEREO wasn't expecting a value of %d", fmt);
++        }
++        if (write)
++            memory->writed(IOCTL_ARG1, this->channels - 1);
++        return 0;
++    }
++    case 0x5005: { // SNDCTL_DSP_SETFMT 
++        if (len!=4) {
++            kpanic("SNDCTL_DSP_SETFMT was expecting a len of 4");
++        }
++        U32 fmt = memory->readd(IOCTL_ARG1);
++		if (fmt != AFMT_QUERY && fmt != this->format) {
++            this->audio->closeAudio();
++        }
++        switch (fmt) {
++        case AFMT_QUERY:
++            break;
++        case AFMT_MU_LAW:
++        case AFMT_A_LAW:
++        case AFMT_IMA_ADPCM:
++        case AFMT_U8:
++			this->format = AFMT_U8;
++            break;
++        case AFMT_S16_LE:
++			this->format = AFMT_S16_LE;
++            break;
++        case AFMT_S16_BE:
++			this->format = AFMT_S16_BE;
++            break;
++        case AFMT_S8:
++			this->format = AFMT_S8;
++            break;
++        case AFMT_U16_LE:
++			this->format = AFMT_U16_LE;
++            break;
++        case AFMT_U16_BE:
++			this->format = AFMT_U16_BE;
++            break;
++        case AFMT_MPEG:
++			this->format = AFMT_U8;
++            break;
++        case AFMT_FLOAT:
++            this->format = AFMT_S16_LE;
++            break;
++        }
++        if (write)
++            memory->writed(IOCTL_ARG1, this->format);
++		else if (this->format != fmt) {
++            kpanic("SNDCTL_DSP_SETFMT dspFmt!=fmt and can't write result");
++        }
++        return 0;
++        }
++    case 0x5006: {// SOUND_PCM_WRITE_CHANNELS
++        U32 channels = memory->readd(IOCTL_ARG1);
++		if (channels != this->channels) {
++            this->audio->closeAudio();
++        }
++        if (channels==1) {
++            this->channels = 1;
++        } else if (channels == 2) {
++            this->channels = 2;
++        } else {
++            this->channels = 2;
++        }
++        if (write)
++            memory->writed(IOCTL_ARG1, this->channels);
++        return 0;
++        }
++    case 0x500A: { // SNDCTL_DSP_SETFRAGMENT
++        U32 value = memory->readd(IOCTL_ARG1);
++        U32 shift = value & 0xFFFF;
++        U32 count = value >> 16;
++        if (shift > 15) {
++            shift = 15;
++        }
++        this->audio->setFragmentSize(1 << shift);
++        this->fragmentCount = std::clamp(count, (U32)2, (U32)64);
++        return 0;
++    }
++    case 0x500B: // SNDCTL_DSP_GETFMTS
++        memory->writed(IOCTL_ARG1, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_LE | AFMT_U16_BE);
++        return 0;
++
++		//typedef struct audio_buf_info {
++		//	int fragments;     /* # of available fragments (partially usend ones not counted) */
++		//	int fragstotal;    /* Total # of fragments allocated */
++		//	int fragsize;      /* Size of a fragment in bytes */
++		//
++		//	int bytes;         /* Available space in bytes (includes partially used fragments) */
++		//	/* Note! 'bytes' could be more than fragments*fragsize */
++		//} audio_buf_info;
++
++    case 0x500C: // SNDCTL_DSP_GETOSPACE
++    {
++        U32 capacity = this->getEffectiveBufferCapacity();
++        U32 used = this->getUsedBufferSize();
++        U32 available = capacity - used;
++        memory->writed(IOCTL_ARG1, available / this->audio->getFragmentSize()); // fragments
++        memory->writed(IOCTL_ARG1 + 4, capacity / this->audio->getFragmentSize());
++        memory->writed(IOCTL_ARG1 + 8, this->audio->getFragmentSize());
++        memory->writed(IOCTL_ARG1 + 12, available);
++        return 0;
++    }
++    case 0x500F: // SNDCTL_DSP_GETCAPS
++        memory->writed(IOCTL_ARG1, DSP_CAP_TRIGGER);
++        return 0;
++    case 0x5010: // SNDCTL_DSP_SETTRIGGER
++        /*
++        if (readd(IOCTL_ARG1) & PCM_ENABLE_OUTPUT) {
++            if (sdlSoundEnabled) {
++                SDL_PauseAudio(0);
++            }
++			this->data->pauseAtLen = 0xFFFFFFFF;
++        } else {            
++			this->data->pauseAtLen = (U32)audioBuffer.size();
++			if (this->data->pauseAtLen == 0) {
++                if (sdlSoundEnabled) {
++                    SDL_PauseAudio(0);
++                }
++            }
++        }
++        */
++        klog("DevDsp::ioctl was not expecting SNDCTL_DSP_SETTRIGGER");
++        return 0;
++    case 0x5012: { // SNDCTL_DSP_GETOPTR
++        U32 fragmentSize = this->audio->getFragmentSize();
++        U32 currentBlocks = fragmentSize ? this->bytesWritten / fragmentSize : 0;
++        U32 blocks = currentBlocks - this->lastOutputBlocks;
++        this->lastOutputBlocks = currentBlocks;
++        U32 capacity = this->getEffectiveBufferCapacity();
++        memory->writed(IOCTL_ARG1, this->bytesWritten); // Total # of bytes written
++        memory->writed(IOCTL_ARG1 + 4, blocks); // # of fragment transitions since last time
++        memory->writed(IOCTL_ARG1 + 8, capacity ? this->bytesWritten % capacity : 0); // Current DMA pointer value
++        return 0;
++    }
++    case 0x5016: // SNDCTL_DSP_SETDUPLEX
++        return -K_EINVAL;
++    case 0x5017: // SNDCTL_DSP_GETODELAY
++        memory->writed(IOCTL_ARG1, this->getUsedBufferSize());
++        return 0;
++    case 0x580C: // SNDCTL_ENGINEINFO
++        if (write) {
++            U32 p = IOCTL_ARG1;
++            p+=4; // int dev; /* Audio device number */
++            memory->strcpy(p, "BoxedWine audio"); p+=64; // oss_devname_t name;
++            memory->writed(p, 0); p+=4; // int busy; /* 0, OPEN_READ, OPEN_WRITE or OPEN_READWRITE */
++            memory->writed(p, -1); p+=4; // int pid;
++            memory->writed(p, PCM_CAP_OUTPUT); p+=4; // int caps;			/* PCM_CAP_INPUT, PCM_CAP_OUTPUT */
++            memory->writed(p, 0); p+=4; // int iformats
++            memory->writed(p, AFMT_U8 | AFMT_S16_LE | AFMT_S16_BE | AFMT_S8 | AFMT_U16_BE); p+=4; // int oformats;
++            memory->writed(p, 0); p+=4; // int magic;			/* Reserved for internal use */
++            memory->strcpy(p, ""); p+=64; // oss_cmd_t cmd;		/* Command using the device (if known) */
++            memory->writed(p, 0); p+=4; // int card_number;
++            memory->writed(p, 0); p+=4; // int port_number;
++            memory->writed(p, 0); p+=4; // int mixer_dev;
++            memory->writed(p, 0); p+=4; // int legacy_device;		/* Obsolete field. Replaced by devnode */
++            memory->writed(p, 1); p+=4; // int enabled;			/* 1=enabled, 0=device not ready at this moment */
++            memory->writed(p, 0); p+=4; // int flags;			/* For internal use only - no practical meaning */
++            memory->writed(p, 11025); p += 4; // int min_rate
++            memory->writed(p, dspMaxOutputFreq); p+=4; // max_rate;	/* Sample rate limits */
++            memory->writed(p, 1); p+=4; // int min_channels
++            memory->writed(p, 2); p+=4; // max_channels;	/* Number of channels supported */
++            memory->writed(p, 0); p+=4; // int binding;			/* DSP_BIND_FRONT, etc. 0 means undefined */
++            memory->writed(p, 0); p+=4; // int rate_source;
++            memory->strcpy(p, ""); p+=32; // oss_handle_t handle;
++            memory->writed(p, 0); p+=4; // unsigned int nrates
++            for (int i=0;i<20;i++) {
++                memory->writed(p, 0); p+=4; // rates[20];	/* Please read the manual before using these */
++            }
++            memory->strcpy(p, ""); p+=64; // oss_longname_t song_name;	/* Song name (if given) */
++            memory->strcpy(p, ""); p+=16; // oss_label_t label;		/* Device label (if given) */
++            memory->writed(p, -1); p+=4; // int latency;			/* In usecs, -1=unknown */
++            memory->strcpy(p, "/dev/dsp"); p+=16; // oss_devnode_t devnode;	/* Device special file name (absolute path) */
++            memory->writed(p, 0); p+=4; // int next_play_engine;		/* Read the documentation for more info */
++            memory->writed(p, 0); // int next_rec_engine;		/* Read the documentation for more info */
++            return 0;
++        }        
++    }
++    return -K_ENODEV;
++}
++
++void DevDsp::waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) {
++    if (events & K_POLLOUT) {
++        if (this->isWriteReady()) {
++            BOXEDWINE_CONDITION_SIGNAL_ALL(parentCondition);
++        } else {
++            BOXEDWINE_CONDITION_ADD_PARENT(this->bufferCond, parentCondition);
++        }
++    } else {
++        BOXEDWINE_CONDITION_REMOVE_PARENT(this->bufferCond, parentCondition);
++    }
++}
++
++FsOpenNode* openDevDsp(const std::shared_ptr<FsNode>& node, U32 flags, U32 data) {
++    return new DevDsp(node, flags);
++}
 diff --git a/source/kernel/kmemory64.cpp b/source/kernel/kmemory64.cpp
 index b4f0ffa1..57b369eb 100644
 --- a/source/kernel/kmemory64.cpp
@@ -5708,44 +6791,692 @@ index b4f0ffa1..57b369eb 100644
  
  #endif // BOXEDWINE_GUEST_X64
 diff --git a/source/kernel/kpoll.cpp b/source/kernel/kpoll.cpp
-index 6b17e257..0c60571e 100644
+index 6b17e257..1474f0eb 100644
 --- a/source/kernel/kpoll.cpp
 +++ b/source/kernel/kpoll.cpp
-@@ -43,6 +43,7 @@ S32 internal_poll(KThread* thread, KPollData* data, U32 count, U32 timeout) {
-         if (interrupted)
-             thread->interrupted = false;
-         
-+        bool hasTimedPoll = false;
-         data = firstData;
-         {
-             BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
-@@ -80,8 +81,12 @@ S32 internal_poll(KThread* thread, KPollData* data, U32 count, U32 timeout) {
-                     if ((data->events & K_POLLIN) != 0 && fd->kobject->isReadReady()) {
-                         data->revents |= K_POLLIN;
-                     }
+@@ -1,314 +1,320 @@
+-/*
+- *  Copyright (C) 2012-2025  The BoxedWine Team
+- *
+- *  This program is free software; you can redistribute it and/or modify
+- *  it under the terms of the GNU General Public License as published by
+- *  the Free Software Foundation; either version 2 of the License, or
+- *  (at your option) any later version.
+- *
+- *  This program is distributed in the hope that it will be useful,
+- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *  GNU General Public License for more details.
+- *
+- *  You should have received a copy of the GNU General Public License
+- *  along with this program; if not, write to the Free Software
+- *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+- */
+-
+-#include "boxedwine.h"
+-
+-#include "kpoll.h"
+-#include "kscheduler.h"
+-#include "kunixsocket.h"
+-
+-static void clearPollData(KThread* thread, KPollData* data, U32 count) {
+-    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
+-    for (U32 i = 0; i < count; i++, data++) {
+-        KFileDescriptor* pFD = thread->process->getFileDescriptor_nolock(data->fd);
+-        if (pFD) {
+-            pFD->kobject->waitForEvents(thread->pollCond, 0);
+-        }
+-    }
+-}
+-
+-S32 internal_poll(KThread* thread, KPollData* data, U32 count, U32 timeout) {
+-    KPollData* firstData=data;
+-
+-    while (true) {        
+-        S32 result = 0;
+-        BOXEDWINE_CRITICAL_SECTION_WITH_CONDITION(thread->pollCond);
+-        bool interrupted = !thread->inSignal && thread->interrupted;
+-        
+-        if (interrupted)
+-            thread->interrupted = false;
+-        
+-        data = firstData;
+-        {
+-            BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
+-            // gather locks before we check the data so that we don't miss one
+-            for (U32 i = 0; i < count; i++) {
+-                KFileDescriptor* fd;
+-                
+-                data->revents = 0;
+-                if (data->fd >= 0) {
+-                    fd = thread->process->getFileDescriptor_nolock(data->fd);
+-                    if (fd) {
+-                        // even if 0, we still don't want to remove it and should still respond to POLLERR and POLLHUP
+-                        fd->kobject->waitForEvents(thread->pollCond, data->events | K_POLLERR);
+-                    } else {
+-                        data->revents = K_POLLNVAL;
+-                    }
+-                }
+-                data++;
+-            }
+-
+-            data = firstData;
+-            for (U32 i = 0; i < count; i++) {
+-                KFileDescriptor* fd = nullptr;
+-                
+-                if (data->fd >= 0) {
+-                    fd = thread->process->getFileDescriptor_nolock(data->fd);
+-                }
+-                if (fd) {
+-                    if (!fd->kobject->isOpen()) {
+-                        data->revents |= K_POLLHUP;
+-                    }
+-                    if ((data->events & K_POLLPRI) && fd->kobject->isPriorityReadReady()) {
+-                        data->revents |= K_POLLPRI;
+-                    }
+-                    if ((data->events & K_POLLIN) != 0 && fd->kobject->isReadReady()) {
+-                        data->revents |= K_POLLIN;
+-                    }
 -                    if ((data->events & K_POLLOUT) != 0 && fd->kobject->isWriteReady()) {
 -                        data->revents |= K_POLLOUT;
+-                    }
+-                    // BW64_POLLREADY: when we DECIDE a unix socket is POLLIN-ready,
+-                    // log its true buffered state AT DECISION TIME (under the fds
+-                    // lock). The epoll busy-loop shows a fd that's perpetually
+-                    // POLLIN-ready but empty; this pins down which field of
+-                    // isReadReady() is non-zero here vs. zero by the time the
+-                    // syscall returns (the spurious-ready producer).
+-                    if ((data->revents & K_POLLIN) && getenv("BW64_POLLREADY") &&
+-                        fd->kobject->type == KTYPE_UNIX_SOCKET) {
+-                        std::shared_ptr<KUnixSocketObject> us =
+-                            std::dynamic_pointer_cast<KUnixSocketObject>(fd->kobject);
+-                        if (us) {
+-                            klog_fmt("POLLREADY fd=%d POLLIN: recvUsed=%ld msgs=%ld inClosed=%d pendTot=%ld pendLive=%ld",
+-                                     (int)data->fd, (long)us->debugRecvUsed(),
+-                                     (long)us->debugMsgsSize(), us->debugInClosed()?1:0,
+-                                     (long)us->debugPendingTotal(), (long)us->debugPendingLive());
+-                        }
+-                    }
+-                    if (data->revents != 0) {
+-                        result++;
+-                    }
+-                }
+-                data++;
+-            }
+-        }
+-        if (result>0) {
+-            thread->condStartWaitTime = 0;
+-            clearPollData(thread, firstData, count);
+-            return result;
+-        }
+-        // Diagnostic: when poll finds NOTHING ready (about to block/timeout),
+-        // dump each fd's readiness + buffered bytes. If a unix socket shows
+-        // recvUsed>0 yet isReadReady()==0 here, that's the epoll-readiness bug;
+-        // if every fd is genuinely empty, the writer/peer never delivered.
+-        if (getenv("BW64_POLLDUMP")) {
+-            BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
+-            char buf[512]; int off = 0;
+-            KPollData* d = firstData;
+-            for (U32 i = 0; i < count && off < 460; i++, d++) {
+-                KFileDescriptor* fd = (d->fd >= 0) ? thread->process->getFileDescriptor_nolock(d->fd) : nullptr;
+-                long used = -1; int rr = -1; int op = -1;
+-                const char* k = "?";
+-                if (fd && fd->kobject) {
+-                    rr = fd->kobject->isReadReady() ? 1 : 0;
+-                    op = fd->kobject->isOpen() ? 1 : 0;
+-                    std::shared_ptr<KUnixSocketObject> us = std::dynamic_pointer_cast<KUnixSocketObject>(fd->kobject);
+-                    if (us) { k = "us"; used = (long)us->debugRecvUsed(); }
+-                }
+-                off += snprintf(buf + off, sizeof(buf) - off, "[fd=%d ev=0x%x rr=%d op=%d %s used=%ld]",
+-                                (int)d->fd, (unsigned)d->events, rr, op, k, used);
+-            }
+-            klog_fmt("POLLDUMP pid=%d to=%d cnt=%d %s",
+-                     (int)(thread->process ? thread->process->id : -1), (int)timeout, (int)count, buf);
+-        }
+-        if (timeout==0) {
+-            clearPollData(thread, firstData, count);
+-            return 0;
+-        }
+-        if (interrupted) {
+-            thread->condStartWaitTime = 0;
+-            clearPollData(thread, firstData, count);
+-            return -K_EINTR;
+-        }
+-        if (!thread->condStartWaitTime) {
+-            thread->condStartWaitTime = KSystem::getMilliesSinceStart();
+-        } else {
+-            U32 diff = KSystem::getMilliesSinceStart()-thread->condStartWaitTime;
+-            if (diff>timeout) {
+-                thread->condStartWaitTime = 0;
+-                clearPollData(thread, firstData, count);
+-                return 0;
+-            }
+-            timeout-=diff;
+-        }   
+-        if (timeout>0xF0000000) {
+-            BOXEDWINE_CONDITION_WAIT(thread->pollCond);
+-        } else {
+-            BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
+-        }
+-        clearPollData(thread, firstData, count);
+-#ifdef BOXEDWINE_MULTI_THREADED
+-		if (KThread::currentThread()->terminating) {
+-			return -K_EINTR;
+-		}
+-        if (KThread::currentThread()->startSignal) {
+-            KThread::currentThread()->startSignal = false;
+-            return -K_CONTINUE;
+-        }
+-#endif        
+-    }
+-}
+-
+-U32 kpoll(KThread* thread, U32 pfds, U32 nfds, U32 timeout) {
+-    U32 address = pfds;
+-    KMemory* memory = thread->memory;
+-
+-    KPollData* pollData = new KPollData[nfds];
+-
+-    for (U32 i=0;i<nfds;i++) {
+-        pollData[i].fd = memory->readd(address); address += 4;
+-        pollData[i].events = memory->readw(address); address += 2;
+-        pollData[i].revents = memory->readw(address); address += 2;
+-    }
+-
+-    S32 result = internal_poll(thread, pollData, nfds, timeout);
+-    if (result >= 0) { 
+-        pfds+=6;
+-        for (U32 i=0;i<nfds;i++) {
+-            memory->writew(pfds, pollData[i].revents);
+-            pfds+=8;
+-        }
+-    }
+-    delete[] pollData;
+-    return result;
+-}
+-
+-
+-U32 kselect(KThread* thread, U32 nfds, U32 readfds, U32 writefds, U32 errorfds, U32 timeout, bool timeoutIsTimeVal, U32 sigmask, bool time64) {
+-    S32 result = 0;
+-    int count = 0;
+-    U32 pollCount = 0;
+-    KMemory* memory = thread->memory;
+-
+-    if (timeout == 0)
+-        timeout = 0x7FFFFFFF;
+-    else {
+-        // timeval, 2nd part is microseconds
+-        // timespec, 2nd part is nanoseconds
+-        if (time64) {
+-            timeout = (U32)(memory->readq(timeout) * 1000 + memory->readd(timeout + 8) / (timeoutIsTimeVal?1000:1000000));
+-        } else {
+-            timeout = memory->readd(timeout) * 1000 + memory->readd(timeout + 4) / (timeoutIsTimeVal ? 1000 : 1000000);
+-        }
+-        if (timeout < NUMBER_OF_MILLIES_TO_SPIN_FOR_WAIT && nfds == 0) {
+-            return KThread::currentThread()->sleep(timeout);
+-        }
+-    }    
+-
+-    KPollData* pollData = new KPollData[nfds];
+-
+-    for (U32 i=0;i<nfds;) {
+-        U32 readbits = 0;
+-        U32 writebits = 0;
+-        U32 errorbits = 0;
+-
+-        if (readfds!=0) {
+-            readbits = memory->readb(readfds + i / 8);
+-        }
+-        if (writefds!=0) {
+-            writebits = memory->readb(writefds + i / 8);
+-        }
+-        if (errorfds!=0) {
+-            errorbits = memory->readb(errorfds + i / 8);
+-        }
+-        for (U32 b = 0; b < 8 && i < nfds; b++, i++) {
+-            U32 mask = 1 << b;
+-            U32 r = readbits & mask;
+-            U32 w = writebits & mask;
+-            U32 e = errorbits & mask;
+-            if (r || w || e) {
+-                U32 events = 0;
+-                if (r)
+-                    events |= K_POLLIN;
+-                if (w)
+-                    events |= K_POLLHUP|K_POLLOUT;
+-                if (e)
+-                    events |= K_POLLERR;
+-                pollData[pollCount].events = events;
+-                pollData[pollCount].fd = i;
+-                pollCount++;
+-            }
+-        }
+-    }    
+-    if (sigmask) {
+-        U32 mask = thread->memory->readd(sigmask);
+-        U64 oldMask = thread->sigMask;
+-        thread->sigMask = mask;
+-
+-        result = internal_poll(thread, pollData, pollCount, timeout);
+-        thread->sigMask = oldMask;
+-    } else {
+-        result = internal_poll(thread, pollData, pollCount, timeout);
+-    }
+-    if (result == -K_WAIT || result == -K_CONTINUE) {
+-        delete[] pollData;
+-        return result;
+-    }
+-
+-    if (readfds)
+-        memory->memset(readfds, 0, (nfds + 7) / 8);
+-    if (writefds)
+-        memory->memset(writefds, 0, (nfds + 7) / 8);
+-    if (errorfds)
+-        memory->memset(errorfds, 0, (nfds + 7) / 8);
+-
+-    if (result <= 0) {
+-        delete[] pollData;
+-        return result;
+-    }
+-
+-    for (U32 i=0;i<pollCount;i++) {
+-        U32 found = 0;
+-        FD fd = pollData[i].fd;
+-        U32 revent = pollData[i].revents;
+-
+-        if (readfds!=0 && ((revent & K_POLLIN) || (revent & K_POLLHUP))) {
+-            U8 v = memory->readb(readfds + fd / 8);
+-            v |= 1 << (fd % 8);
+-            memory->writeb(readfds + fd / 8, v);
+-            found = 1;
+-        }
+-        if (writefds!=0 && (revent & K_POLLOUT)) {
+-            U8 v = memory->readb(writefds + fd / 8);
+-            v |= 1 << (fd % 8);
+-            memory->writeb(writefds + fd / 8, v);
+-            found = 1;
+-        }
+-        if (errorfds!=0 && (revent & K_POLLERR)) {
+-            U8 v = memory->readb(errorfds + fd / 8);
+-            v |= 1 << (fd % 8);
+-            memory->writeb(errorfds + fd / 8, v);
+-            found = 1;
+-        }
+-        if (found) {
+-            count++;
+-        }
+-    }
+-    delete[] pollData;
+-    return count;
+-}
++/*
++ *  Copyright (C) 2012-2025  The BoxedWine Team
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
++ */
++
++#include "boxedwine.h"
++
++#include "kpoll.h"
++#include "kscheduler.h"
++#include "kunixsocket.h"
++
++static void clearPollData(KThread* thread, KPollData* data, U32 count) {
++    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
++    for (U32 i = 0; i < count; i++, data++) {
++        KFileDescriptor* pFD = thread->process->getFileDescriptor_nolock(data->fd);
++        if (pFD) {
++            pFD->kobject->waitForEvents(thread->pollCond, 0);
++        }
++    }
++}
++
++S32 internal_poll(KThread* thread, KPollData* data, U32 count, U32 timeout) {
++    KPollData* firstData=data;
++
++    while (true) {        
++        S32 result = 0;
++        BOXEDWINE_CRITICAL_SECTION_WITH_CONDITION(thread->pollCond);
++        bool interrupted = !thread->inSignal && thread->interrupted;
++        
++        if (interrupted)
++            thread->interrupted = false;
++        
++        bool hasTimedPoll = false;
++        data = firstData;
++        {
++            BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
++            // gather locks before we check the data so that we don't miss one
++            for (U32 i = 0; i < count; i++) {
++                KFileDescriptor* fd;
++                
++                data->revents = 0;
++                if (data->fd >= 0) {
++                    fd = thread->process->getFileDescriptor_nolock(data->fd);
++                    if (fd) {
++                        // even if 0, we still don't want to remove it and should still respond to POLLERR and POLLHUP
++                        fd->kobject->waitForEvents(thread->pollCond, data->events | K_POLLERR);
++                    } else {
++                        data->revents = K_POLLNVAL;
++                    }
++                }
++                data++;
++            }
++
++            data = firstData;
++            for (U32 i = 0; i < count; i++) {
++                KFileDescriptor* fd = nullptr;
++                
++                if (data->fd >= 0) {
++                    fd = thread->process->getFileDescriptor_nolock(data->fd);
++                }
++                if (fd) {
++                    if (!fd->kobject->isOpen()) {
++                        data->revents |= K_POLLHUP;
++                    }
++                    if ((data->events & K_POLLPRI) && fd->kobject->isPriorityReadReady()) {
++                        data->revents |= K_POLLPRI;
++                    }
++                    if ((data->events & K_POLLIN) != 0 && fd->kobject->isReadReady()) {
++                        data->revents |= K_POLLIN;
++                    }
 +                    if ((data->events & K_POLLOUT) != 0) {
 +                        if (fd->kobject->isWriteReady()) {
 +                            data->revents |= K_POLLOUT;
-+                        } else if (fd->kobject->type == KTYPE_FILE) {
-+                            hasTimedPoll = true;
 +                        }
-                     }
-                     // BW64_POLLREADY: when we DECIDE a unix socket is POLLIN-ready,
-                     // log its true buffered state AT DECISION TIME (under the fds
-@@ -156,7 +161,10 @@ S32 internal_poll(KThread* thread, KPollData* data, U32 count, U32 timeout) {
-             }
-             timeout-=diff;
-         }   
--        if (timeout>0xF0000000) {
++                    }
++                    // BW64_POLLREADY: when we DECIDE a unix socket is POLLIN-ready,
++                    // log its true buffered state AT DECISION TIME (under the fds
++                    // lock). The epoll busy-loop shows a fd that's perpetually
++                    // POLLIN-ready but empty; this pins down which field of
++                    // isReadReady() is non-zero here vs. zero by the time the
++                    // syscall returns (the spurious-ready producer).
++                    if ((data->revents & K_POLLIN) && getenv("BW64_POLLREADY") &&
++                        fd->kobject->type == KTYPE_UNIX_SOCKET) {
++                        std::shared_ptr<KUnixSocketObject> us =
++                            std::dynamic_pointer_cast<KUnixSocketObject>(fd->kobject);
++                        if (us) {
++                            klog_fmt("POLLREADY fd=%d POLLIN: recvUsed=%ld msgs=%ld inClosed=%d pendTot=%ld pendLive=%ld",
++                                     (int)data->fd, (long)us->debugRecvUsed(),
++                                     (long)us->debugMsgsSize(), us->debugInClosed()?1:0,
++                                     (long)us->debugPendingTotal(), (long)us->debugPendingLive());
++                        }
++                    }
++                    if (data->revents != 0) {
++                        result++;
++                    }
++                }
++                data++;
++            }
++        }
++        if (result>0) {
++            thread->condStartWaitTime = 0;
++            clearPollData(thread, firstData, count);
++            return result;
++        }
++        // Diagnostic: when poll finds NOTHING ready (about to block/timeout),
++        // dump each fd's readiness + buffered bytes. If a unix socket shows
++        // recvUsed>0 yet isReadReady()==0 here, that's the epoll-readiness bug;
++        // if every fd is genuinely empty, the writer/peer never delivered.
++        if (getenv("BW64_POLLDUMP")) {
++            BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(thread->process->fdsMutex);
++            char buf[512]; int off = 0;
++            KPollData* d = firstData;
++            for (U32 i = 0; i < count && off < 460; i++, d++) {
++                KFileDescriptor* fd = (d->fd >= 0) ? thread->process->getFileDescriptor_nolock(d->fd) : nullptr;
++                long used = -1; int rr = -1; int op = -1;
++                const char* k = "?";
++                if (fd && fd->kobject) {
++                    rr = fd->kobject->isReadReady() ? 1 : 0;
++                    op = fd->kobject->isOpen() ? 1 : 0;
++                    std::shared_ptr<KUnixSocketObject> us = std::dynamic_pointer_cast<KUnixSocketObject>(fd->kobject);
++                    if (us) { k = "us"; used = (long)us->debugRecvUsed(); }
++                }
++                off += snprintf(buf + off, sizeof(buf) - off, "[fd=%d ev=0x%x rr=%d op=%d %s used=%ld]",
++                                (int)d->fd, (unsigned)d->events, rr, op, k, used);
++            }
++            klog_fmt("POLLDUMP pid=%d to=%d cnt=%d %s",
++                     (int)(thread->process ? thread->process->id : -1), (int)timeout, (int)count, buf);
++        }
++        if (timeout==0) {
++            clearPollData(thread, firstData, count);
++            return 0;
++        }
++        if (interrupted) {
++            thread->condStartWaitTime = 0;
++            clearPollData(thread, firstData, count);
++            return -K_EINTR;
++        }
++        if (!thread->condStartWaitTime) {
++            thread->condStartWaitTime = KSystem::getMilliesSinceStart();
++        } else {
++            U32 diff = KSystem::getMilliesSinceStart()-thread->condStartWaitTime;
++            if (diff>timeout) {
++                thread->condStartWaitTime = 0;
++                clearPollData(thread, firstData, count);
++                return 0;
++            }
++            timeout-=diff;
++        }   
 +        if (hasTimedPoll) {
 +            U32 waitMs = (timeout > 0xF0000000 || timeout > 10) ? 10 : timeout;
 +            BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, waitMs);
 +        } else if (timeout>0xF0000000) {
-             BOXEDWINE_CONDITION_WAIT(thread->pollCond);
-         } else {
-             BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
++            BOXEDWINE_CONDITION_WAIT(thread->pollCond);
++        } else {
++            BOXEDWINE_CONDITION_WAIT_TIMEOUT(thread->pollCond, timeout);
++        }
++        clearPollData(thread, firstData, count);
++#ifdef BOXEDWINE_MULTI_THREADED
++		if (KThread::currentThread()->terminating) {
++			return -K_EINTR;
++		}
++        if (KThread::currentThread()->startSignal) {
++            KThread::currentThread()->startSignal = false;
++            return -K_CONTINUE;
++        }
++#endif        
++    }
++}
++
++U32 kpoll(KThread* thread, U32 pfds, U32 nfds, U32 timeout) {
++    U32 address = pfds;
++    KMemory* memory = thread->memory;
++
++    KPollData* pollData = new KPollData[nfds];
++
++    for (U32 i=0;i<nfds;i++) {
++        pollData[i].fd = memory->readd(address); address += 4;
++        pollData[i].events = memory->readw(address); address += 2;
++        pollData[i].revents = memory->readw(address); address += 2;
++    }
++
++    S32 result = internal_poll(thread, pollData, nfds, timeout);
++    if (result >= 0) { 
++        pfds+=6;
++        for (U32 i=0;i<nfds;i++) {
++            memory->writew(pfds, pollData[i].revents);
++            pfds+=8;
++        }
++    }
++    delete[] pollData;
++    return result;
++}
++
++
++U32 kselect(KThread* thread, U32 nfds, U32 readfds, U32 writefds, U32 errorfds, U32 timeout, bool timeoutIsTimeVal, U32 sigmask, bool time64) {
++    S32 result = 0;
++    int count = 0;
++    U32 pollCount = 0;
++    KMemory* memory = thread->memory;
++
++    if (timeout == 0)
++        timeout = 0x7FFFFFFF;
++    else {
++        // timeval, 2nd part is microseconds
++        // timespec, 2nd part is nanoseconds
++        if (time64) {
++            timeout = (U32)(memory->readq(timeout) * 1000 + memory->readd(timeout + 8) / (timeoutIsTimeVal?1000:1000000));
++        } else {
++            timeout = memory->readd(timeout) * 1000 + memory->readd(timeout + 4) / (timeoutIsTimeVal ? 1000 : 1000000);
++        }
++        if (timeout < NUMBER_OF_MILLIES_TO_SPIN_FOR_WAIT && nfds == 0) {
++            return KThread::currentThread()->sleep(timeout);
++        }
++    }    
++
++    KPollData* pollData = new KPollData[nfds];
++
++    for (U32 i=0;i<nfds;) {
++        U32 readbits = 0;
++        U32 writebits = 0;
++        U32 errorbits = 0;
++
++        if (readfds!=0) {
++            readbits = memory->readb(readfds + i / 8);
++        }
++        if (writefds!=0) {
++            writebits = memory->readb(writefds + i / 8);
++        }
++        if (errorfds!=0) {
++            errorbits = memory->readb(errorfds + i / 8);
++        }
++        for (U32 b = 0; b < 8 && i < nfds; b++, i++) {
++            U32 mask = 1 << b;
++            U32 r = readbits & mask;
++            U32 w = writebits & mask;
++            U32 e = errorbits & mask;
++            if (r || w || e) {
++                U32 events = 0;
++                if (r)
++                    events |= K_POLLIN;
++                if (w)
++                    events |= K_POLLHUP|K_POLLOUT;
++                if (e)
++                    events |= K_POLLERR;
++                pollData[pollCount].events = events;
++                pollData[pollCount].fd = i;
++                pollCount++;
++            }
++        }
++    }    
++    if (sigmask) {
++        U32 mask = thread->memory->readd(sigmask);
++        U64 oldMask = thread->sigMask;
++        thread->sigMask = mask;
++
++        result = internal_poll(thread, pollData, pollCount, timeout);
++        thread->sigMask = oldMask;
++    } else {
++        result = internal_poll(thread, pollData, pollCount, timeout);
++    }
++    if (result == -K_WAIT || result == -K_CONTINUE) {
++        delete[] pollData;
++        return result;
++    }
++
++    if (readfds)
++        memory->memset(readfds, 0, (nfds + 7) / 8);
++    if (writefds)
++        memory->memset(writefds, 0, (nfds + 7) / 8);
++    if (errorfds)
++        memory->memset(errorfds, 0, (nfds + 7) / 8);
++
++    if (result <= 0) {
++        delete[] pollData;
++        return result;
++    }
++
++    for (U32 i=0;i<pollCount;i++) {
++        U32 found = 0;
++        FD fd = pollData[i].fd;
++        U32 revent = pollData[i].revents;
++
++        if (readfds!=0 && ((revent & K_POLLIN) || (revent & K_POLLHUP))) {
++            U8 v = memory->readb(readfds + fd / 8);
++            v |= 1 << (fd % 8);
++            memory->writeb(readfds + fd / 8, v);
++            found = 1;
++        }
++        if (writefds!=0 && (revent & K_POLLOUT)) {
++            U8 v = memory->readb(writefds + fd / 8);
++            v |= 1 << (fd % 8);
++            memory->writeb(writefds + fd / 8, v);
++            found = 1;
++        }
++        if (errorfds!=0 && (revent & K_POLLERR)) {
++            U8 v = memory->readb(errorfds + fd / 8);
++            v |= 1 << (fd % 8);
++            memory->writeb(errorfds + fd / 8, v);
++            found = 1;
++        }
++        if (found) {
++            count++;
++        }
++    }
++    delete[] pollData;
++    return count;
++}
+diff --git a/source/kernel/kprocess.cpp b/source/kernel/kprocess.cpp
+index 051f6ba2..fa8ec747 100644
+--- a/source/kernel/kprocess.cpp
++++ b/source/kernel/kprocess.cpp
+@@ -24,6 +24,7 @@
+ #include "bufferaccess.h"
+ #include "ksignal.h"
+ #include "kepoll.h"
++#include "ripSampler.h"
+ #include "../io/fsmemnode.h"
+ #include "../io/fsmemopennode.h"
+ #include "../io/fsfilenode.h"
+@@ -1926,11 +1927,34 @@ U32 KProcess::clone64(KThread* thread, U64 flags, U64 child_stack, U64 ptid, U64
+     // Decisive for bug #2: if wineserver only ever has ONE guest thread, the
+     // "concurrent async-queue list surgery" race is impossible and the
+     // free_async_queue double-release must be a request-ORDERING issue instead.
+-    if (getenv("BW64_THREADLOG")) {
++    if (getenv("BW64_THREADLOG") || getenv("BW64_RIPSTACK")) {
+         klog_fmt("THREADLOG: clone64 pid=%u (%s) -> new tid=%u (parent tid=%u)",
+                  (unsigned)this->id,
+                  this->exe.length() ? this->exe.c_str() : this->name.c_str(),
+                  (unsigned)newThread->id, (unsigned)thread->id);
++        if (getenv("BW64_RIPSTACK") && parentCpu && parentCpu->memory) {
++            std::string ripBase; U64 ripOff = 0;
++            bool ripRes = ripSamplerResolve((int)this->id, parentCpu->rip, ripBase, ripOff);
++            U64 rsp = parentCpu->reg[X64_RSP].u64;
++            std::string frames;
++            int frameCount = 0;
++            for (U64 sp = rsp; sp < rsp + 0x1800 && frameCount < 10; sp += 8) {
++                U64 value = parentCpu->memory->readq(sp);
++                std::string base; U64 off = 0;
++                if (ripSamplerResolve((int)this->id, value, base, off)) {
++                    if (!frames.empty()) frames += ",";
++                    char hexbuf[32]; snprintf(hexbuf, sizeof(hexbuf), "0x%llx", (unsigned long long)off);
++                    frames += base + "+" + hexbuf;
++                    frameCount++;
++                }
++            }
++            if (frames.empty()) frames = "none";
++            klog_fmt("THREADCREATE pid=%u tid=%u creatorRip=%s%s0x%llx rsp=0x%llx frames=%s",
++                     (unsigned)this->id, (unsigned)newThread->id,
++                     ripRes ? ripBase.c_str() : "(unmapped)", ripRes ? "+" : "@",
++                     (unsigned long long)(ripRes ? ripOff : parentCpu->rip),
++                     (unsigned long long)rsp, frames.c_str());
++        }
+     }
+     scheduleThread(newThread);
+     return newThread->id;
 diff --git a/source/kernel/syscall64.cpp b/source/kernel/syscall64.cpp
 index 11cae741..b886e0e3 100644
 --- a/source/kernel/syscall64.cpp
