@@ -2345,10 +2345,10 @@ index 35a83de8..82c46404 100644
              L.rip = rip;
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..c98d312a
+index 00000000..ed2c3111
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3134 @@
+@@ -0,0 +1,3146 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -3565,7 +3565,7 @@ index 00000000..c98d312a
 +
 +    // Inline register SHL/SHR/SAR (immediate or CL). Memory and rotate forms stay on fallback.
 +    bool emitShiftInstruction(const CPU64::BRec& rec, U64 nextRip, U32 insnsDone, U32 exitDepth) {
-+        if (!(rec.sub == 0 || rec.sub == 4 || rec.sub == 5 || rec.sub == 6 || rec.sub == 7)) return false;
++        if (!(rec.sub == 0 || rec.sub == 1 || rec.sub == 4 || rec.sub == 5 || rec.sub == 6 || rec.sub == 7)) return false;
 +        U32 size = rec.size;
 +        bool rex = rec.rexPresent != 0;
 +        U32 wbits = size * 8;
@@ -3584,7 +3584,7 @@ index 00000000..c98d312a
 +        }
 +        code.localSet(L_D);
 +
-+        if (rec.sub == 0) { // ROL
++        if (rec.sub == 0 || rec.sub == 1) { // ROL/ROR
 +            code.localGet(L_D);
 +            code.u8(0x50); // i64.eqz
 +            code.u8(0x04); code.u8(0x40); // if count == 0: exact no-op
@@ -3594,10 +3594,17 @@ index 00000000..c98d312a
 +            // makes the c==0 rotation expression produce the original value.
 +            code.localGet(L_D); code.i64Const((S64)wbits); code.u8(0x82); // i64.rem_u
 +            code.localSet(L_E);
-+            code.localGet(L_A); code.localGet(L_E); code.u8(0x86); // shl
-+            code.localGet(L_A);
-+            code.i64Const((S64)wbits); code.localGet(L_E); code.u8(0x7D); // wbits-c
-+            code.u8(0x88); // shr_u
++            if (rec.sub == 0) {
++                code.localGet(L_A); code.localGet(L_E); code.u8(0x86); // shl
++                code.localGet(L_A);
++                code.i64Const((S64)wbits); code.localGet(L_E); code.u8(0x7D); // wbits-c
++                code.u8(0x88); // shr_u
++            } else {
++                code.localGet(L_A); code.localGet(L_E); code.u8(0x88); // shr_u
++                code.localGet(L_A);
++                code.i64Const((S64)wbits); code.localGet(L_E); code.u8(0x7D); // wbits-c
++                code.u8(0x86); // shl
++            }
 +            code.u8(0x84); // or
 +            code.localSet(L_C);
 +            emitMaskLocal(size, L_C);
@@ -3607,7 +3614,7 @@ index 00000000..c98d312a
 +            code.i32Const((S32)~(X64_CF | X64_OF));
 +            code.u8(0x71); // i32.and
 +            code.localSet(L_FLG);
-+            code.localGet(L_C); code.i64Const(1); code.u8(0x83);
++            code.localGet(L_C); code.i64Const(rec.sub == 0 ? 1 : (S64)sb); code.u8(0x83);
 +            code.localSet(L_R); // CF bit as i64
 +            code.localGet(L_R); emitOrFlagI64Nonzero(X64_CF);
 +
@@ -3615,7 +3622,12 @@ index 00000000..c98d312a
 +            code.u8(0x04); code.u8(0x40);
 +            code.localGet(L_C); code.i64Const((S64)sb); code.u8(0x83);
 +            code.i64Const(0); code.u8(0x52); // msb(result) != 0
-+            code.localGet(L_R); code.i64Const(0); code.u8(0x52); // cf != 0
++            if (rec.sub == 0) {
++                code.localGet(L_R); code.i64Const(0); code.u8(0x52); // cf != 0
++            } else {
++                code.localGet(L_C); code.i64Const((S64)(sb >> 1)); code.u8(0x83);
++                code.i64Const(0); code.u8(0x52); // second msb(result) != 0
++            }
 +            code.u8(0x73); // i32.xor
 +            emitOrFlagI32(X64_OF);
 +            code.u8(0x0B);
