@@ -1,5 +1,5 @@
 diff --git a/include/cpu64.h b/include/cpu64.h
-index 812c33c2..ca08fd49 100644
+index 812c33c2..23e28d71 100644
 --- a/include/cpu64.h
 +++ b/include/cpu64.h
 @@ -250,73 +250,140 @@ private:
@@ -39,7 +39,7 @@ index 812c33c2..ca08fd49 100644
 +        BK_CVTSS_SD, BK_CVTSI_FP, BK_CVTFP_SI, BK_CVTPS_DQ, BK_CVTPS_PD,
 +        BK_MOVD_TO_XMM, BK_MOVD_FROM_XMM, BK_MOVQ_XMM_LD,
 +        BK_FP_PS, BK_SHUFPS, BK_UNARY, BK_F7_MULDIV, BK_CDQ,
-+        BK_CMOV, BK_SETCC,
++        BK_CMOV, BK_SETCC, BK_RDTSC,
          BK_CALL, BK_RET, BK_JMP, BK_CALL_IND, BK_JMP_IND   // terminators (keep last)
      };
      struct BRec {
@@ -324,13 +324,15 @@ index aa2b2fef..5be31b8a 100644
      // Compiled out (measured ~4% on cpu_bench from code-layout displacement
      // alone — pay it only when the Phase 2 block executor buys it back).
 diff --git a/include/ripSampler.h b/include/ripSampler.h
-index 510927e8..db83ad6b 100644
+index 510927e8..8786adc8 100644
 --- a/include/ripSampler.h
 +++ b/include/ripSampler.h
-@@ -54,6 +54,7 @@ void ripSamplerReleaseSlot(int slot);
+@@ -53,7 +53,8 @@ void ripSamplerReleaseSlot(int slot);
+ // Record a loaded module segment [lo, lo+len) -> path for pid, so a sampled rip
  // can be resolved to file+offset. Called from the file-backed mmap path (DSO/PE
  // segments) and the ELF loader (the initial wine64/ld.so/glibc images).
- void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path);
+-void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path);
++void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path, U64 fileBias = 0);
 +bool ripSamplerResolve(int pid, U64 rip, std::string& outBase, U64& outOff);
  
  // Drop all module ranges for pid (execve replaces the address space — stale
@@ -406,7 +408,7 @@ index 76726bab..51f1ef35 100644
  #$(TEST_BUILD_DIR)/boxedwineTest: $(TEST_OBJS)
  #	$(CC) $(TEST_OBJS) -o $@ $(LDFLAGS)
 diff --git a/source/emulation/cpu/cpu64.cpp b/source/emulation/cpu/cpu64.cpp
-index f8d6017f..6eb4b039 100644
+index f8d6017f..a7532a3d 100644
 --- a/source/emulation/cpu/cpu64.cpp
 +++ b/source/emulation/cpu/cpu64.cpp
 @@ -24,6 +24,9 @@ std::mutex g_splitLockMutex;
@@ -540,7 +542,7 @@ index f8d6017f..6eb4b039 100644
      switch (cc & 0xF) {
          case 0x0: return (rflags & X64_OF) != 0;
          case 0x1: return (rflags & X64_OF) == 0;
-@@ -2791,7 +2802,12 @@ dsp_38:
+@@ -2791,7 +2802,14 @@ dsp_38:
          // 0F 31 — RDTSC. Returns guest "cycles" in EDX:EAX. We just shove the
          // host microsecond counter in; precision doesn't matter for early boot.
          if (op2 == 0x31) {
@@ -550,11 +552,13 @@ index f8d6017f..6eb4b039 100644
 +            // near boot lets small fast users of it stay in 32-bit range.
 +            static const U64 tscStart = KSystem::getSystemTimeAsMicroSeconds();
 +            U64 nowUs = KSystem::getSystemTimeAsMicroSeconds();
-+            U64 tsc = nowUs > tscStart ? nowUs - tscStart : 0;
++            U64 elapsedUs = nowUs > tscStart ? nowUs - tscStart : 0;
++            U64 tsc = ((elapsedUs / 1000000ULL) << 32) +
++                      ((elapsedUs % 1000000ULL) * 4294967296ULL) / 1000000ULL;
              reg[X64_RAX].setU64((U32)(tsc & 0xFFFFFFFF));
              reg[X64_RDX].setU64((U32)(tsc >> 32));
              rip += opOff + 2;
-@@ -2934,6 +2950,62 @@ dsp_43:
+@@ -2934,6 +2952,62 @@ dsp_43:
          S64 step = (rflags & X64_DF) ? -(S64)size : (S64)size;
          U64 count = (p.rep != 0) ? reg[X64_RCX].u64 : 1;
          if (p.asize32) count &= 0xFFFFFFFFULL;
@@ -617,7 +621,7 @@ index f8d6017f..6eb4b039 100644
          while (count--) {
              U64 src = reg[X64_RSI].u64;
              U64 dst = reg[X64_RDI].u64;
-@@ -7633,7 +7705,8 @@ void CPU64::run() {
+@@ -7633,7 +7707,8 @@ void CPU64::run() {
          }
  #ifdef BOXEDWINE_BLOCK_EXEC
          {
@@ -627,7 +631,7 @@ index f8d6017f..6eb4b039 100644
              if (bn) {
                  instructionCount += bn;
                  if (instructionCount >= nextPoll) {
-@@ -7688,17 +7761,224 @@ void CPU64::run() {
+@@ -7688,17 +7763,224 @@ void CPU64::run() {
  
  #ifdef BOXEDWINE_BLOCK_EXEC
  static std::atomic<U64> g_bsBuilt{0}, g_bsExec{0}, g_bsInsn{0}, g_bsTotal{0}, g_bsNextReport{100000000ULL};
@@ -852,7 +856,7 @@ index f8d6017f..6eb4b039 100644
  bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmBytes, BRecipe& out) {
      U8 modrm = fetchByte(modrmAddr);
      U8 mod = (modrm >> 6) & 0x3;
-@@ -7746,6 +8026,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
+@@ -7746,6 +8028,9 @@ bool CPU64::decodeModRMRecipe(U64 modrmAddr, const Prefixes& p, U32 trailingImmB
          out.disp = (S32)fetchDword(modrmAddr + out.length);
          out.length += 4;
      }
@@ -862,7 +866,7 @@ index f8d6017f..6eb4b039 100644
      return true;
  }
  
-@@ -7758,6 +8041,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
+@@ -7758,6 +8043,10 @@ __attribute__((always_inline)) inline CPU64::ModRM CPU64::resolveRecipe(const BR
          m.rmIndex = r.rmIndex;
          return m;
      }
@@ -873,7 +877,7 @@ index f8d6017f..6eb4b039 100644
      if (r.ripRel) {
          m.isRipRel = true;
          m.effAddr = r.ripTarget;
-@@ -7779,6 +8066,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7779,6 +8068,8 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (blockArenaCursor + BBLOCK_MAX_RECS > BBLOCK_ARENA_RECS) {
          blockArenaCursor = 0;
          blockEpoch++;                      // invalidates every existing block
@@ -882,7 +886,7 @@ index f8d6017f..6eb4b039 100644
      }
      b.recOff = blockArenaCursor;
      BRec* recs = &blockArena[b.recOff];
-@@ -7795,19 +8084,17 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7795,48 +8086,144 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
          }
          rip = savedRip;
          U8 op = fetchByte(r + opOff);
@@ -905,7 +909,15 @@ index f8d6017f..6eb4b039 100644
          // operand-size/rep). Conditions mirror the interpreter's 0F handlers.
          if (op == 0x0F) {
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -7816,27 +8103,118 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
++            if (op2 == 0x31) { // RDTSC: no ModRM, no flags
++                rec.kind = BK_RDTSC;
++                rec.len = (U8)(opOff + 2);
++                b.n++;
++                r += rec.len;
++                continue;
++            }
+             bool mov128 =
+                 ((op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29) && !p.rep) ||
                  ((op2 == 0x6F || op2 == 0x7F) && (p.osize16 || p.rep == 0xF3));
              bool sse66 = p.osize16 && !p.rep;
              int kind = -1;
@@ -1028,7 +1040,7 @@ index f8d6017f..6eb4b039 100644
              rec.len = (U8)(opOff + 1 + rec.mr.length);
          } else if (op <= 0x3D && ((op & 0x06) != 0x06) && (op & 0x7) <= 3) {
              U8 form = op & 0x7;
-@@ -7891,19 +8269,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -7891,19 +8278,35 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
                  rec.len = (U8)(opOff + 5);
              }
          } else if (op == 0xF6 || op == 0xF7) {
@@ -1075,7 +1087,7 @@ index f8d6017f..6eb4b039 100644
          } else if (op == 0xFF) {
              if (!decodeModRMRecipe(r + opOff + 1, p, 0, rec.mr)) break;
              U8 sub = rec.mr.regField & 0x7;
-@@ -8042,6 +8436,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8042,6 +8445,34 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
              rec.kind = BK_MOVSXD;
              rec.sub = 4;
              rec.len = (U8)(opOff + 1 + rec.mr.length);
@@ -1110,18 +1122,18 @@ index f8d6017f..6eb4b039 100644
          } else if (op == 0x0F && (fetchByte(r + opOff + 1) & 0xF6) == 0xB6) {
              // 0F B6/B7 MOVZX, 0F BE/BF MOVSX
              U8 op2 = fetchByte(r + opOff + 1);
-@@ -8058,20 +8480,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
+@@ -8058,20 +8489,79 @@ bool CPU64::buildBlock(U64 startRip, BBlock& b) {
      if (endOp < 512 && b.n < BBLOCK_MAX_RECS) {
          // the instruction at the end wasn't consumed (terminators did b.n++
          // AND advanced r, so only count when the last record isn't a Jcc)
 -        if (b.n == 0 || recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8) g_bsEndOp[endOp]++;
 +        if (b.n == 0 || (recs[b.n - 1].kind < BK_CALL && recs[b.n - 1].kind != BK_JCC8)) g_bsEndOp[endOp]++;
++    }
++    if (b.n == 0) {
++        return false;
      }
 -    if (b.n < 2) {
 -        return false;                               // not worth a block
-+    if (b.n == 0) {
-+        return false;
-+    }
 +    // Backward dead-flag elimination: if an ALU op's flags are guaranteed to be
 +    // completely overwritten by a later op in the same block before any reader,
 +    // mark noFlags=1 to skip flag computation at execution time.
@@ -1195,7 +1207,7 @@ index f8d6017f..6eb4b039 100644
      b.epoch = blockEpoch;
      blockArenaCursor += b.n;
      blockStatsBuilt++;
-@@ -8085,79 +8566,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
+@@ -8085,79 +8575,157 @@ bool CPU64::blockRecMayWrite(const BRec& rec) {
      case BK_MOV_RM_R: case BK_ALU_RM_R: case BK_ALU_RM_IMM:
      case BK_SHIFT_IMM: case BK_SHIFT_CL: case BK_MOV_RM_IMM:
      case BK_INCDEC: case BK_MOV128_ST:
@@ -1379,7 +1391,7 @@ index f8d6017f..6eb4b039 100644
              S64 sa, sb;
              if (size == 4) { sa = (S64)(S32)a; sb = (S64)(S32)bv; }
              else { sa = (S64)a; sb = (S64)bv; }
-@@ -8170,45 +8729,43 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8170,45 +8738,53 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (overflow) rflags |= X64_CF | X64_OF;
              if (size == 4) reg[m.regField].setU32((U32)res);
              else reg[m.regField].setU64(res);
@@ -1436,10 +1448,20 @@ index f8d6017f..6eb4b039 100644
          }
          case BK_NOP: {
 -            rip += rec.len;
++            break;
++        }
++        case BK_RDTSC: {
++            static const U64 tscStart = KSystem::getSystemTimeAsMicroSeconds();
++            U64 nowUs = KSystem::getSystemTimeAsMicroSeconds();
++            U64 elapsedUs = nowUs > tscStart ? nowUs - tscStart : 0;
++            U64 tsc = ((elapsedUs / 1000000ULL) << 32) +
++                      ((elapsedUs % 1000000ULL) * 4294967296ULL) / 1000000ULL;
++            reg[X64_RAX].setU64((U32)(tsc & 0xFFFFFFFF));
++            reg[X64_RDX].setU64((U32)(tsc >> 32));
              break;
          }
          case BK_MOV128_LD: {
-@@ -8216,10 +8773,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8216,10 +8792,9 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.regField] = xmm[m.rmIndex];
              } else {
@@ -1452,7 +1474,7 @@ index f8d6017f..6eb4b039 100644
              break;
          }
          case BK_MOV128_ST: {
-@@ -8227,17 +8783,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8227,17 +8802,16 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              if (m.isReg) {
                  xmm[m.rmIndex] = xmm[m.regField];
              } else {
@@ -1473,7 +1495,7 @@ index f8d6017f..6eb4b039 100644
              U64 dLo = xmm[m.regField].lo, dHi = xmm[m.regField].hi;
              switch (rec.sub) {
                  case 0x54: case 0xDB: xmm[m.regField].lo = dLo & srcLo;  xmm[m.regField].hi = dHi & srcHi;  break;
-@@ -8245,14 +8800,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8245,14 +8819,21 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
                  case 0x56: case 0xEB: xmm[m.regField].lo = dLo | srcLo;  xmm[m.regField].hi = dHi | srcHi;  break;
                  default:              xmm[m.regField].lo = dLo ^ srcLo;  xmm[m.regField].hi = dHi ^ srcHi;  break;
              }
@@ -1497,7 +1519,7 @@ index f8d6017f..6eb4b039 100644
              U32 elemBits = rec.sub;
              U64 mask = (1ULL << elemBits) - 1;
              U64 outLo = 0, outHi = 0;
-@@ -8262,126 +8824,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8262,126 +8843,526 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
              }
              xmm[m.regField].lo = outLo;
              xmm[m.regField].hi = outHi;
@@ -2064,7 +2086,7 @@ index f8d6017f..6eb4b039 100644
  // BW64_BLOCKSTATS=1: every guest thread folds its counters into process-wide
  // totals at the run-loop poll cadence; a line is logged every ~100M guest
  // instructions (wine sessions are usually killed, so no atexit report).
-@@ -8389,17 +9351,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
+@@ -8389,17 +9370,17 @@ U32 CPU64::execBlock(const BBlock& b, U64 maxInsn) {
  // (the "what to implement next" list), logged with the totals.
  
  void CPU64::blockStatsMaybeReport() {
@@ -2086,7 +2108,7 @@ index f8d6017f..6eb4b039 100644
      if (bw64BlockStatsLevel() >= 2) {
          // top 16 block-ending opcodes (index: 0x000-0x0FF one-byte, 0x100-0x1FF 0F-prefixed)
          U64 snap[512];
-@@ -8408,41 +9370,182 @@ void CPU64::blockStatsMaybeReport() {
+@@ -8408,41 +9389,182 @@ void CPU64::blockStatsMaybeReport() {
              int best = -1;
              for (int i = 0; i < 512; i++) if (snap[i] && (best < 0 || snap[i] > snap[best])) best = i;
              if (best < 0) break;
@@ -2289,7 +2311,7 @@ index f8d6017f..6eb4b039 100644
  // Random sequences built ONLY from instruction forms the block builder
  // accepts (plus a few it rejects, so mid-block interpreter fallback is
 diff --git a/source/emulation/cpu/normal/ripSampler.cpp b/source/emulation/cpu/normal/ripSampler.cpp
-index 35a83de8..82c46404 100644
+index 35a83de8..c8a1df64 100644
 --- a/source/emulation/cpu/normal/ripSampler.cpp
 +++ b/source/emulation/cpu/normal/ripSampler.cpp
 @@ -18,6 +18,7 @@
@@ -2300,6 +2322,24 @@ index 35a83de8..82c46404 100644
  #include "ksystem.h"
  
  #include <atomic>
+@@ -97,14 +98,14 @@ static LastSample g_last[RIP_MAX_SLOTS];
+ // Module-range table: per-pid [lo,hi) -> path, so a sampled rip resolves to
+ // "<basename>+0x<off>". Populated at module-load time, queried off the hot path.
+ // ---------------------------------------------------------------------------
+-struct ModRange { U64 lo; U64 hi; std::string path; };
++struct ModRange { U64 lo; U64 hi; std::string path; U64 fileBias; };
+ static std::map<int, std::vector<ModRange>> g_modRanges;
+ static std::mutex g_modMutex;
+ 
+-void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path) {
++void ripSamplerNoteModule(int pid, U64 lo, U64 len, const std::string& path, U64 fileBias) {
+     if (!ripSamplerEnabled() || len == 0) return;
+     std::lock_guard<std::mutex> lk(g_modMutex);
+-    g_modRanges[pid].push_back({lo, lo + len, path});
++    g_modRanges[pid].push_back({lo, lo + len, path, fileBias});
+ }
+ 
+ void ripSamplerClearPid(int pid) {
 @@ -113,7 +114,7 @@ void ripSamplerClearPid(int pid) {
      g_modRanges.erase(pid);
  }
@@ -2309,6 +2349,15 @@ index 35a83de8..82c46404 100644
      std::lock_guard<std::mutex> lk(g_modMutex);
      auto it = g_modRanges.find(pid);
      if (it == g_modRanges.end()) return false;
+@@ -123,7 +124,7 @@ static bool ripSamplerResolve(int pid, U64 rip, std::string& outBase, U64& outOf
+         if (rip >= r->lo && rip < r->hi) {
+             size_t slash = r->path.find_last_of('/');
+             outBase = (slash == std::string::npos) ? r->path : r->path.substr(slash + 1);
+-            outOff = rip - r->lo;
++            outOff = r->fileBias + (rip - r->lo);
+             return true;
+         }
+     }
 @@ -167,6 +168,33 @@ static void ripSamplerLoop() {
                           (unsigned long long)rip,
                           res ? hbBase.c_str() : "(unmapped)", res ? "+" : " @",
@@ -2343,12 +2392,21 @@ index 35a83de8..82c46404 100644
              }
  
              L.rip = rip;
+@@ -264,7 +292,7 @@ bool ripSamplerEnabled() { return false; }
+ int  ripSamplerAcquireSlot(int, int) { return -1; }
+ void ripSamplerPublish(int, CPU64*) {}
+ void ripSamplerReleaseSlot(int) {}
+-void ripSamplerNoteModule(int, U64, U64, const std::string&) {}
++void ripSamplerNoteModule(int, U64, U64, const std::string&, U64) {}
+ void ripSamplerClearPid(int) {}
+ 
+ #endif
 diff --git a/source/emulation/cpu/wasmjit64.cpp b/source/emulation/cpu/wasmjit64.cpp
 new file mode 100644
-index 00000000..ed2c3111
+index 00000000..22aaa8e1
 --- /dev/null
 +++ b/source/emulation/cpu/wasmjit64.cpp
-@@ -0,0 +1,3146 @@
+@@ -0,0 +1,3168 @@
 +// WasmJit64: x86-64 -> WebAssembly Multi-Block Trace JIT for Boxedwine64.
 +// Compiles hot decoded BBlock traces into native WebAssembly bytecode via
 +// WebAssembly.Module + wasmTable, running directly through V8 TurboFan /
@@ -2359,6 +2417,7 @@ index 00000000..ed2c3111
 +#include "boxedwine.h"
 +#include "cpu64.h"
 +#include "kmemory64.h"
++#include "ksystem.h"
 +#include <emscripten.h>
 +#include <vector>
 +#include <unordered_map>
@@ -2377,7 +2436,7 @@ index 00000000..ed2c3111
 +    const U8* bytesPtr, U32 bytesLen, U32 reuseSlot,
 +    U32 fnR8, U32 fnR16, U32 fnR32, U32 fnR64,
 +    U32 fnW8, U32 fnW16, U32 fnW32, U32 fnW64,
-+    U32 fnFb, U32 fnLookup
++    U32 fnFb, U32 fnLookup, U32 fnRdtsc
 +), {
 +    try {
 +        var bytes = new Uint8Array(wasmMemory.buffer, bytesPtr >>> 0, bytesLen >>> 0).slice();
@@ -2396,6 +2455,7 @@ index 00000000..ed2c3111
 +                w64: wasmTable.get(fnW64),
 +                fb:  wasmTable.get(fnFb),
 +                lj:  wasmTable.get(fnLookup),
++                rt:  wasmTable.get(fnRdtsc),
 +            }
 +        };
 +        var inst = new WebAssembly.Instance(mod, imports);
@@ -2488,8 +2548,8 @@ index 00000000..ed2c3111
 +enum JitImport : U32 {
 +    IMP_R8 = 0, IMP_R16 = 1, IMP_R32 = 2, IMP_R64 = 3,
 +    IMP_W8 = 4, IMP_W16 = 5, IMP_W32 = 6, IMP_W64 = 7,
-+    IMP_FB = 8, IMP_LOOKUP = 9,
-+    IMP_COUNT = 10
++    IMP_FB = 8, IMP_LOOKUP = 9, IMP_RDTSC = 10,
++    IMP_COUNT = 11
 +};
 +
 +// Local indices in chained trace functions. Params 1..16 are x86 GPRs and
@@ -2568,6 +2628,14 @@ index 00000000..ed2c3111
 +    return 0.0;
 +}
 +
++extern "C" U64 jitRdtsc64Value() {
++    static const U64 tscStart = KSystem::getSystemTimeAsMicroSeconds();
++    U64 nowUs = KSystem::getSystemTimeAsMicroSeconds();
++    U64 elapsedUs = nowUs > tscStart ? nowUs - tscStart : 0;
++    return ((elapsedUs / 1000000ULL) << 32) +
++           ((elapsedUs % 1000000ULL) * 4294967296ULL) / 1000000ULL;
++}
++
 +class WasmJit64 {
 +public:
 +    static U32 jitRead8Miss(CPU64* cpu, U64 addr)  { return cpu->fastRead8Miss(addr); }
@@ -2619,7 +2687,7 @@ index 00000000..ed2c3111
 +            "TEST_RM_IMM","INCDEC","PUSH_RM","NOP","SHIFT_CL","MOV128_LD","MOV128_ST","PLOGIC","PCMPEQ","PMOVMSKB",
 +            "MOVSS_LD","MOVSS_ST","MOVSD_LD","MOVSD_ST","FP_SS","FP_SD","UCOMISS","UCOMISD",
 +            "CVTSS_SD","CVTSI_FP","CVTFP_SI","CVTPS_DQ","CVTPS_PD","MOVD_TO_XMM","MOVD_FROM_XMM","MOVQ_XMM_LD",
-+            "FP_PS","SHUFPS","UNARY","F7_MULDIV","CDQ","CMOV","SETCC","CALL","RET","JMP","CALL_IND","JMP_IND"
++            "FP_PS","SHUFPS","UNARY","F7_MULDIV","CDQ","CMOV","SETCC","RDTSC","CALL","RET","JMP","CALL_IND","JMP_IND"
 +        };
 +        return k < sizeof(names) / sizeof(names[0]) ? names[k] : "?";
 +    }
@@ -2635,6 +2703,7 @@ index 00000000..ed2c3111
 +        cpu->execSingleRec(*rec, insnRip, slowWrite, bailOut);
 +        return (slowWrite ? 1u : 0u) | (bailOut ? 2u : 0u);
 +    }
++
 +
 +    struct TraceEmitter {
 +    WBuf code;
@@ -5113,6 +5182,15 @@ index 00000000..ed2c3111
 +                    }
 +                    break;
 +
++                case CPU64::BK_RDTSC:
++                    c.call(IMP_RDTSC);
++                    c.localSet(L_A);
++                    c.localGet(L_A); c.u8(0xA7); // i32.wrap_i64
++                    em.storeReg32ZeroExt(X64_RAX);
++                    c.localGet(L_A); c.i64Const(32); c.u8(0x88); c.u8(0xA7); // high32
++                    em.storeReg32ZeroExt(X64_RDX);
++                    break;
++
 +                case CPU64::BK_PLOGIC:
 +                    if (rec.sub == 0x54 || rec.sub == 0x55 || rec.sub == 0x56 || rec.sub == 0x57 ||
 +                        rec.sub == 0xDB || rec.sub == 0xDF || rec.sub == 0xEB || rec.sub == 0xEF) {
@@ -5387,7 +5465,7 @@ index 00000000..ed2c3111
 +        // T4: (i32, i64, i64) -> i32       [w64]
 +        // T5: (i32, i32, i64) -> i32       [fb]
 +        WBuf secType;
-+        secType.uleb(6);
++        secType.uleb(7);
 +        auto addSig = [&](std::initializer_list<U8> params, std::initializer_list<U8> results) {
 +            secType.u8(0x60);
 +            secType.uleb((U32)params.size()); for (U8 t : params) secType.u8(t);
@@ -5400,6 +5478,7 @@ index 00000000..ed2c3111
 +        addSig({0x7F, 0x7E, 0x7F}, {0x7F}); // 3: w8/w16/w32
 +        addSig({0x7F, 0x7E, 0x7E}, {0x7F}); // 4: w64
 +        addSig({0x7F, 0x7F, 0x7E}, {0x7F}); // 5: fb
++        addSig({}, {0x7E});                 // 6: rdtsc
 +        mod.section(1, secType);
 +
 +        // Section 2: Import section (memory + 9 helper functions)
@@ -5414,7 +5493,7 @@ index 00000000..ed2c3111
 +        };
 +        addFnImp("r8",  1); addFnImp("r16", 1); addFnImp("r32", 1); addFnImp("r64", 2);
 +        addFnImp("w8",  3); addFnImp("w16", 3); addFnImp("w32", 3); addFnImp("w64", 4);
-+        addFnImp("fb",  5); addFnImp("lj",  1);
++        addFnImp("fb",  5); addFnImp("lj",  1); addFnImp("rt",  6);
 +        mod.section(2, secImp);
 +
 +        // Section 3: Function section (1 function of type 0)
@@ -5471,7 +5550,8 @@ index 00000000..ed2c3111
 +            (U32)(uintptr_t)&jitWrite8Miss, (U32)(uintptr_t)&jitWrite16Miss,
 +            (U32)(uintptr_t)&jitWrite32Miss,(U32)(uintptr_t)&jitWrite64Miss,
 +            (U32)(uintptr_t)&jitExecRecFallback,
-+            (U32)(uintptr_t)&WasmJit64::jitLookupTrace
++            (U32)(uintptr_t)&WasmJit64::jitLookupTrace,
++            (U32)(uintptr_t)&jitRdtsc64Value
 +        );
 +        g_jitCompileUs.fetch_add((U64)((emscripten_get_now() - compileStartMs) * 1000.0), std::memory_order_relaxed);
 +        if (slot == 0) {
@@ -7789,8 +7869,21 @@ index 051f6ba2..fa8ec747 100644
      }
      scheduleThread(newThread);
      return newThread->id;
+diff --git a/source/kernel/loader/loader64.cpp b/source/kernel/loader/loader64.cpp
+index 2c5445df..1b259302 100644
+--- a/source/kernel/loader/loader64.cpp
++++ b/source/kernel/loader/loader64.cpp
+@@ -258,7 +258,7 @@ static bool mapSegments(KMemory64* mem, FsOpenNode* openNode,
+         // BW64_RIPSAMPLE: the initial wine64/ld.so/glibc images are mapped here
+         // (not through sys_mmap64_file), so record them too for RIP resolution.
+         if (ripSamplerEnabled() && modPath) {
+-            ripSamplerNoteModule(pid, alignedAddr, mapLen, modPath);
++            ripSamplerNoteModule(pid, alignedAddr, mapLen, modPath, seg.offset - trailing);
+         }
+         if (seg.filesz > 0) {
+             std::vector<U8> buf((size_t)seg.filesz);
 diff --git a/source/kernel/syscall64.cpp b/source/kernel/syscall64.cpp
-index 11cae741..b886e0e3 100644
+index 11cae741..d24f806b 100644
 --- a/source/kernel/syscall64.cpp
 +++ b/source/kernel/syscall64.cpp
 @@ -16,6 +16,18 @@
@@ -7822,6 +7915,24 @@ index 11cae741..b886e0e3 100644
      // BW64_DIRTRACE: log every O_DIRECTORY open (flags&0x10000) so we can see
      // exactly which directories the failing loader enumerates while hunting for
      // kernel32.dll, and whether the open itself succeeds.
+@@ -1470,7 +1485,7 @@ static U64 sys_mmap64_file(CPU64* cpu, U64 addr, U64 length, U64 prot,
+         if ((S64)r < 0) return r;
+         if (ripSamplerEnabled() && kfile->openFile->node) {
+             ripSamplerNoteModule((int)cpu->thread->process->id, aligned, mapLen,
+-                                 kfile->openFile->node->path.c_str());
++                                 kfile->openFile->node->path.c_str(), offset - (addr - aligned));
+         }
+         return addr;
+     }
+@@ -1574,7 +1589,7 @@ static U64 sys_mmap64_file(CPU64* cpu, U64 addr, U64 length, U64 prot,
+     // span the BW64_FMMAP trace prints above.
+     if (ripSamplerEnabled() && kfile->openFile->node) {
+         ripSamplerNoteModule((int)cpu->thread->process->id, aligned, mapLen,
+-                             kfile->openFile->node->path.c_str());
++                             kfile->openFile->node->path.c_str(), offset - (addr - aligned));
+     }
+     return addr;
+ }
 @@ -1683,6 +1698,16 @@ static U64 sys_execve64(CPU64* cpu, U64 pathAddr, U64 argvAddr, U64 envpAddr) {
      // ~1-in-2 cold boots died this way. Make every bare wineserver spawn
      // persistent, so whichever instance wins the lock keeps the session alive.

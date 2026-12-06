@@ -44,6 +44,53 @@ def trim_prefix_archive(path):
     manifest.write_text(json.dumps({"name": path.name, "totalBytes": size, "chunkBytes": size, "parts": [path.name]}, separators=(",", ":")) + "\n")
 
 
+FASTCLOCK_GLIBC_SHA256 = "ffdd473d0d92995801a96200b7783b7a6272deaa7bc159910348e58c6d36bf45"
+
+
+def patch_glibc_archive(path):
+    # glibc clock_gettime normally enters the kernel syscall layer for every
+    # call. Geometry Dash/cocos2d calls this path many times per frame through
+    # Wine's performance counter implementation. Replace the body with a tiny
+    # userspace conversion from CPU64's real microsecond RDTSC counter. This
+    # preserves monotonic real time for valid timespec pointers while avoiding
+    # dozens of emulated syscall-path instructions per call.
+    fastclock = bytes.fromhex(
+        "4885f674170f314889164869c000ca9a3b48c1e820"
+        "4889460831c0c3b8ffffffffc3"
+    )
+    clock_off = 0xcf420
+    with ZipFile(path) as source:
+        entries = [(info, source.read(info)) for info in source.infolist()]
+    patched = False
+    already = False
+    rewritten = path.with_suffix(".fastclock.zip")
+    with ZipFile(rewritten, "w", compression=ZIP_DEFLATED, compresslevel=9) as output:
+        for info, data in entries:
+            if info.filename == "lib/x86_64-linux-gnu/libc.so.6":
+                data = bytearray(data)
+                if bytes(data[clock_off:clock_off + len(fastclock)]) == fastclock:
+                    already = True
+                else:
+                    expected = bytes.fromhex("488b05713a1000488b80e00200004885c0")
+                    if bytes(data[clock_off:clock_off + len(expected)]) != expected:
+                        raise ValueError("unexpected libc clock_gettime prologue")
+                    data[clock_off:clock_off + len(fastclock)] = fastclock
+                    for pos in range(clock_off + len(fastclock), clock_off + 0x70):
+                        data[pos] = 0x90
+                    patched = True
+                data = bytes(data)
+            output.writestr(info, data)
+    if patched:
+        rewritten.replace(path)
+    else:
+        rewritten.unlink()
+    if not (patched or already):
+        raise ValueError("glibc-rootfs64.zip is missing lib/x86_64-linux-gnu/libc.so.6")
+    size = path.stat().st_size
+    manifest = path.with_suffix(".zip.manifest.json")
+    manifest.write_text(json.dumps({"name": path.name, "totalBytes": size, "chunkBytes": size, "parts": [path.name]}, separators=(",", ":")) + "\n")
+
+
 def digest(path):
     h = hashlib.sha256()
     with path.open("rb") as stream:
@@ -118,7 +165,7 @@ def main():
 
         for name, expected in ASSETS.items():
             cached = DESTINATION / name
-            cache_digest = TRIMMED_PREFIX_SHA256 if name == "prefix64.zip" else expected
+            cache_digest = TRIMMED_PREFIX_SHA256 if name == "prefix64.zip" else (FASTCLOCK_GLIBC_SHA256 if name == "glibc-rootfs64.zip" else expected)
             if cached.is_file() and digest(cached) == cache_digest:
                 continue
             fetched = stage / name
@@ -134,6 +181,8 @@ def main():
                 if digest(fetched) != TRIMMED_PREFIX_SHA256:
                     raise ValueError("Unexpected trimmed prefix64.zip contents")
             fetched.replace(cached)
+
+        patch_glibc_archive(DESTINATION / "glibc-rootfs64.zip")
 
         # Re-split Wine into smaller parts. The service worker satisfies a
         # lazy range by completing the containing part; upstream's 90 MiB
