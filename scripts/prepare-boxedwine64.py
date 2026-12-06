@@ -208,6 +208,24 @@ def main():
                             info.filename not in runtime_whitelist):
                         continue
                     data = source_zip.read(info)
+                    # ucrtbase memcpy/memmove normally copies 64 bytes per
+                    # iteration through SSE instructions, which is extremely
+                    # expensive under the x86-to-wasm JIT.  Keep Wine's exact
+                    # overlap test, then implement the safe forward case with
+                    # REP MOVSB; the emulated CPU already executes that form as
+                    # one host bulk copy.  Backward/overlapping memmove still
+                    # uses Wine's original backward path.
+                    if info.filename == "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/ucrtbase.dll":
+                        patch_off = 0x64527
+                        expected = bytes.fromhex("4983f8040f82ce000000")
+                        replacement = bytes.fromhex("4889c84c89c1f3a45f5ec3")
+                        if bytes(data[patch_off:patch_off + len(expected)]) != expected:
+                            raise ValueError("unexpected ucrtbase sse2_memmove bytes")
+                        data = bytearray(data)
+                        data[patch_off:patch_off + len(replacement)] = replacement
+                        for pos in range(patch_off + len(replacement), 0x64540):
+                            data[pos] = 0x90
+                        data = bytes(data)
                     # Wine ships its Windows binaries with large .debug_* sections.
                     # Windows never loads them; stripping debug metadata preserves
                     # functionality while removing roughly half of the compressed
