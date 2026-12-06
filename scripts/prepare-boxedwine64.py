@@ -237,6 +237,13 @@ def main():
                         for pos in range(memset_off + len(memset_replacement), memset_off + 0x20):
                             data[pos] = 0x90
                         data = bytes(data)
+                    # Browser builds cannot expose real XInput devices through
+                    # Wine's Linux input stack, but cocos2d/GLFW still polls
+                    # XInputGetState every frame.  Replace the service-scanning
+                    # Wine DLL with a tiny deterministic no-controller stub;
+                    # keyboard/mouse input is independent and unaffected.
+                    if info.filename == "usr/lib/x86_64-linux-gnu/wine/x86_64-windows/xinput1_4.dll":
+                        data = (Path(__file__).parent.parent / "advanced" / "xinput1_4.dll").read_bytes()
                     # Wine ships its Windows binaries with large .debug_* sections.
                     # Windows never loads them; stripping debug metadata preserves
                     # functionality while removing roughly half of the compressed
