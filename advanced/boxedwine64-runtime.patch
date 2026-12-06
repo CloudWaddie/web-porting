@@ -5495,6 +5495,306 @@ index 00000000..ed2c3111
 +}
 +
 +#endif // BOXEDWINE_GUEST_X64 && BOXEDWINE_BLOCK_EXEC && __EMSCRIPTEN__
+diff --git a/source/io/fszipopennode.cpp b/source/io/fszipopennode.cpp
+index 505c5248..f94798c0 100644
+--- a/source/io/fszipopennode.cpp
++++ b/source/io/fszipopennode.cpp
+@@ -1,123 +1,172 @@
+-/*
+- *  Copyright (C) 2012-2025  The BoxedWine Team
+- *
+- *  This program is free software; you can redistribute it and/or modify
+- *  it under the terms of the GNU General Public License as published by
+- *  the Free Software Foundation; either version 2 of the License, or
+- *  (at your option) any later version.
+- *
+- *  This program is distributed in the hope that it will be useful,
+- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+- *  GNU General Public License for more details.
+- *
+- *  You should have received a copy of the GNU General Public License
+- *  along with this program; if not, write to the Free Software
+- *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
+- */
+-
+-#include "boxedwine.h"
+-
+-#ifdef BOXEDWINE_ZLIB
+-
+-#include "fszipopennode.h"
+-#include "fszipnode.h"
+-#include "fszip.h"
+-
+-
+-FsZipOpenNode::FsZipOpenNode(std::shared_ptr<FsNode> node, std::shared_ptr<FsZipNode>& zipNode, U32 flags, U64 offset) : FsOpenNode(node, flags), zipNode(zipNode), pos(0), offset(offset) {
+-}
+-
+-S64 FsZipOpenNode::length() {
+-    return this->node->length();
+-}
+-
+-bool FsZipOpenNode::setLength(S64 len) {
+-    // if this file was open for write, it would have been copied to the file system
+-    kpanic("FsZipOpenNode::setLength should not have been called"); 
+-    return false;
+-}
+-
+-S64 FsZipOpenNode::getFilePointer() {
+-    return this->pos;
+-}
+-
+-S64 FsZipOpenNode::seek(S64 pos) {
+-    if (pos>(S64)this->node->length())
+-        this->pos = this->node->length();
+-    else
+-        this->pos = pos;
+-    return this->pos;
+-}
+-
+-void FsZipOpenNode::close() {
+-}
+-
+-bool FsZipOpenNode::isOpen() {
+-    return true;
+-}
+-
+-U32 FsZipOpenNode::ioctl(KThread* thread, U32 request) {
+-    return -K_ENODEV;
+-}
+-
+-void FsZipOpenNode::setAsync(bool isAsync) {
+-    if (isAsync)
+-        kdebug("FsZipOpenNode::setAsync not implemented");
+-}
+-
+-bool FsZipOpenNode::isAsync() {
+-    return false;
+-}
+-
+-void FsZipOpenNode::waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) {
+-    kdebug("FsZipOpenNode::waitForEvents not implemented");
+-}
+-
+-bool FsZipOpenNode::isWriteReady() {
+-    return (this->flags & K_O_ACCMODE)!=K_O_RDONLY;
+-}
+-
+-bool FsZipOpenNode::isReadReady() {
+-    return (this->flags & K_O_ACCMODE)!=K_O_WRONLY;
+-}
+-
+-U32 FsZipOpenNode::map(KThread* thread, U32 address, U32 len, S32 prot, S32 flags, U64 off) {
+-    return 0;
+-}
+-
+-bool FsZipOpenNode::canMap() {
+-    return true;
+-}
+-
+-U32 FsZipOpenNode::readNative(U8* buffer, U32 len) {
+-    U32 result = 0;
+-    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(*getReadMutex());
+-    std::shared_ptr<FsZip> fsZip = zipNode->fsZip.lock();
+-    if (fsZip) {
+-        fsZip->setupZipRead(this->offset, this->pos, this);
+-        result = unzReadCurrentFile(fsZip->zipfile, buffer, len);
+-        this->pos += result;
+-        fsZip->lastZipFileOffset = this->pos;
+-    }
+-    return result;
+-}
+-
+-U32 FsZipOpenNode::writeNative(U8* buffer, U32 len) {
+-    kpanic("FsZipOpenNode::writeNative not implemented");
+-    return 0;
+-}
+-
+-void FsZipOpenNode::reopen() {
+-    this->pos = 0;
+-}
+-
+-BOXEDWINE_MUTEX* FsZipOpenNode::getReadMutex() {
+-    std::shared_ptr<FsZip> fsZip = zipNode->fsZip.lock();
+-    if (fsZip) {
+-        return &fsZip->readMutex;
+-    }
+-    return nullptr;
+-}
+-
+-#endif
++/*
++ *  Copyright (C) 2012-2025  The BoxedWine Team
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  You should have received a copy of the GNU General Public License
++ *  along with this program; if not, write to the Free Software
++ *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
++ */
++
++#include "boxedwine.h"
++
++#ifdef BOXEDWINE_ZLIB
++
++#include "fszipopennode.h"
++#include "fszipnode.h"
++#include "fszip.h"
++
++
++
++#ifdef __EMSCRIPTEN__
++// Geometry Dash chooses its startup resolution from constants inside
++// GeometryDash.exe.  The lazy zip may store that executable compressed, so
++// patch the decompressed bytes here rather than patching raw zip bytes in the
++// fetching layer.  The browser launcher writes the desired resolution into
++// shared wasm memory once, and every pthread observes the same values.
++static std::atomic<int> g_gdPatchWidth{0};
++static std::atomic<int> g_gdPatchHeight{0};
++
++extern "C" EMSCRIPTEN_KEEPALIVE void bw64SetGeometryDashResolution(int width, int height) {
++    g_gdPatchWidth.store(width, std::memory_order_release);
++    g_gdPatchHeight.store(height, std::memory_order_release);
++}
++
++static void gdApplyBytes(U8* buffer, U32 len, U64 start, U64 pos, const U8* bytes, U32 count) {
++    if (pos + count <= start || pos >= start + len) return;
++    U64 from = pos > start ? pos : start;
++    U64 to = pos + count < start + len ? pos + count : start + len;
++    memcpy(buffer + (from - start), bytes + (from - pos), (size_t)(to - from));
++}
++
++static void patchGeometryDashRead(U8* buffer, U32 len, U64 start) {
++    static const U8 force[] = {0x41, 0xb8, 0x08, 0x00, 0x00, 0x00, 0x90};
++    static const U8 branch[] = {0xe9, 0x51, 0x01, 0x00, 0x00, 0x90};
++    static const U8 heightLoad[] = {0xf3, 0x0f, 0x10, 0x15, 0x3a, 0xde, 0x5a, 0x00};
++    static const U8 widthLoad[] = {0xf3, 0x0f, 0x10, 0x0d, 0x63, 0xde, 0x5a, 0x00};
++    gdApplyBytes(buffer, len, start, 0x9744f, force, sizeof(force));
++    gdApplyBytes(buffer, len, start, 0x9728d, branch, sizeof(branch));
++    gdApplyBytes(buffer, len, start, 0x2870d2, heightLoad, sizeof(heightLoad));
++    gdApplyBytes(buffer, len, start, 0x2870dd, widthLoad, sizeof(widthLoad));
++    float hf = (float)g_gdPatchHeight.load(std::memory_order_acquire);
++    float wf = (float)g_gdPatchWidth.load(std::memory_order_acquire);
++    U8 hb[4], wb[4];
++    memcpy(hb, &hf, 4);
++    memcpy(wb, &wf, 4);
++    gdApplyBytes(buffer, len, start, 0x834314, hb, 4);
++    gdApplyBytes(buffer, len, start, 0x834348, wb, 4);
++}
++#endif
++
++FsZipOpenNode::FsZipOpenNode(std::shared_ptr<FsNode> node, std::shared_ptr<FsZipNode>& zipNode, U32 flags, U64 offset) : FsOpenNode(node, flags), zipNode(zipNode), pos(0), offset(offset) {
++}
++
++S64 FsZipOpenNode::length() {
++    return this->node->length();
++}
++
++bool FsZipOpenNode::setLength(S64 len) {
++    // if this file was open for write, it would have been copied to the file system
++    kpanic("FsZipOpenNode::setLength should not have been called"); 
++    return false;
++}
++
++S64 FsZipOpenNode::getFilePointer() {
++    return this->pos;
++}
++
++S64 FsZipOpenNode::seek(S64 pos) {
++    if (pos>(S64)this->node->length())
++        this->pos = this->node->length();
++    else
++        this->pos = pos;
++    return this->pos;
++}
++
++void FsZipOpenNode::close() {
++}
++
++bool FsZipOpenNode::isOpen() {
++    return true;
++}
++
++U32 FsZipOpenNode::ioctl(KThread* thread, U32 request) {
++    return -K_ENODEV;
++}
++
++void FsZipOpenNode::setAsync(bool isAsync) {
++    if (isAsync)
++        kdebug("FsZipOpenNode::setAsync not implemented");
++}
++
++bool FsZipOpenNode::isAsync() {
++    return false;
++}
++
++void FsZipOpenNode::waitForEvents(BOXEDWINE_CONDITION& parentCondition, U32 events) {
++    kdebug("FsZipOpenNode::waitForEvents not implemented");
++}
++
++bool FsZipOpenNode::isWriteReady() {
++    return (this->flags & K_O_ACCMODE)!=K_O_RDONLY;
++}
++
++bool FsZipOpenNode::isReadReady() {
++    return (this->flags & K_O_ACCMODE)!=K_O_WRONLY;
++}
++
++U32 FsZipOpenNode::map(KThread* thread, U32 address, U32 len, S32 prot, S32 flags, U64 off) {
++    return 0;
++}
++
++bool FsZipOpenNode::canMap() {
++    return true;
++}
++
++U32 FsZipOpenNode::readNative(U8* buffer, U32 len) {
++    U32 result = 0;
++    BOXEDWINE_CRITICAL_SECTION_WITH_MUTEX(*getReadMutex());
++    std::shared_ptr<FsZip> fsZip = zipNode->fsZip.lock();
++    if (fsZip) {
++        U64 readStart = (U64)this->pos;
++        fsZip->setupZipRead(this->offset, this->pos, this);
++        result = unzReadCurrentFile(fsZip->zipfile, buffer, len);
++#ifdef __EMSCRIPTEN__
++        if (result && this->node->path.endsWith("/GeometryDash.exe")
++            && g_gdPatchWidth.load(std::memory_order_acquire) > 0
++            && g_gdPatchHeight.load(std::memory_order_acquire) > 0) {
++            patchGeometryDashRead(buffer, result, readStart);
++        }
++#endif
++        this->pos += result;
++        fsZip->lastZipFileOffset = this->pos;
++    }
++    return result;
++}
++
++U32 FsZipOpenNode::writeNative(U8* buffer, U32 len) {
++    kpanic("FsZipOpenNode::writeNative not implemented");
++    return 0;
++}
++
++void FsZipOpenNode::reopen() {
++    this->pos = 0;
++}
++
++BOXEDWINE_MUTEX* FsZipOpenNode::getReadMutex() {
++    std::shared_ptr<FsZip> fsZip = zipNode->fsZip.lock();
++    if (fsZip) {
++        return &fsZip->readMutex;
++    }
++    return nullptr;
++}
++
++#endif
 diff --git a/source/io/fszipurl.cpp b/source/io/fszipurl.cpp
 index c8712275..2d0e4a9f 100644
 --- a/source/io/fszipurl.cpp

@@ -314,15 +314,15 @@
 +        var width = Number(sm[1]) | 0, height = Number(sm[2]) | 0;
 +        var fields = spec.substring(8).split(";").slice(1);
 +        var base = 0;
-+        window.bw64LazyZipPatches = window.bw64LazyZipPatches || {};
-+        fields.forEach(function (field) {
-+            var sep = field.lastIndexOf("|");
-+            if (sep < 0) return;
-+            var url = field.substring(0, sep);
-+            var size = Number(field.substring(sep + 1)) || 0;
-+            window.bw64LazyZipPatches[url] = { base: base, width: width, height: height };
-+            base += size;
-+        });
++        window.bw64GeometryDashResolution = { width: width, height: height };
++        (function pushResolution(attempt) {
++            var M = liveModule || window.Module;
++            if (M && typeof M._bw64SetGeometryDashResolution === "function") {
++                M._bw64SetGeometryDashResolution(width, height);
++                return;
++            }
++            if (attempt < 1000) setTimeout(function () { pushResolution(attempt + 1); }, 30);
++        })(0);
 +        prefetchLazySpec(spec);
 +        console.log("Geometry Dash lazy archive resolution patch armed at " + width + "x" + height);
 +    }
