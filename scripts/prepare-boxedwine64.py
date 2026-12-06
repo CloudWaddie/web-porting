@@ -225,6 +225,17 @@ def main():
                         data[patch_off:patch_off + len(replacement)] = replacement
                         for pos in range(patch_off + len(replacement), 0x64540):
                             data[pos] = 0x90
+                        # memset gets the same treatment through REP STOSB,
+                        # preserving its exact argument/return registers while
+                        # letting the CPU emulator use its host bulk-fill path.
+                        memset_off = 0x6a180
+                        memset_expected = bytes.fromhex("4889c80fb6d248b901")
+                        memset_replacement = bytes.fromhex("57 49 89 c9 0f b6 c2 4c 89 c1 4c 89 cf f3 aa 4c 89 c8 5f c3")
+                        if bytes(data[memset_off:memset_off + len(memset_expected)]) != memset_expected:
+                            raise ValueError("unexpected ucrtbase memset bytes")
+                        data[memset_off:memset_off + len(memset_replacement)] = memset_replacement
+                        for pos in range(memset_off + len(memset_replacement), memset_off + 0x20):
+                            data[pos] = 0x90
                         data = bytes(data)
                     # Wine ships its Windows binaries with large .debug_* sections.
                     # Windows never loads them; stripping debug metadata preserves
